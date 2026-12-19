@@ -24,10 +24,16 @@
 //! quota-aware analogue. If that call fails, or the platform offers neither,
 //! the floor is *skipped* for that pass and logged once: a bad reading must
 //! never be a reason to delete a call.
+//!
+//! The floor is skipped too when deleting *everything* here would still leave
+//! the volume under it: then something else filled the disk, and emptying the
+//! spool would lose every waiting call without fixing anything. The sweep says
+//! so ([`Sweep::floor_unreachable`]) and [`FloorAlarm`] logs it.
 
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// How a spool learns the free space on its volume.
 ///
@@ -137,7 +143,7 @@ static ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
 ///
 /// Logged once per process per class of failure: an unreadable mount point is a
 /// standing condition, not an event, and the sweep runs every 30 s.
-fn measure(dir: &Path, free_space: FreeSpaceFn) -> Option<u64> {
+pub(crate) fn measure(dir: &Path, free_space: FreeSpaceFn) -> Option<u64> {
     let first = free_space(dir);
     // A missing directory is not a broken mount: an empty spool's directory
     // tree can be pruned away (or never created yet), and the right answer is
@@ -185,12 +191,53 @@ pub struct Sweep {
     /// Free bytes on the volume after the pass, or `None` when it could not be
     /// measured (in which case the floor was not enforced this pass).
     pub free_bytes: Option<u64>,
+    /// The volume is below its floor and evicting every entry would not have
+    /// reached it, so the floor evicted nothing.
+    pub floor_unreachable: bool,
 }
 
 impl Sweep {
     /// Entries dropped for either reason.
     pub fn evicted(&self) -> u64 {
         self.cap_evicted + self.floor_evicted
+    }
+}
+
+/// How often a floor that stays out of reach is logged again.
+const FLOOR_ALARM_REPEAT: Duration = Duration::from_secs(3600);
+
+/// Logs [`Sweep::floor_unreachable`] when it starts, hourly while it lasts, and
+/// once when it clears. The sweep itself runs every 30 s.
+#[derive(Debug, Default)]
+pub struct FloorAlarm {
+    logged_at: Option<Instant>,
+}
+
+impl FloorAlarm {
+    /// Look at one sweep of the spool in `dir`; true when it logged the alarm.
+    pub fn check(&mut self, sweep: &Sweep, dir: &Path, min_free_bytes: u64) -> bool {
+        if !sweep.floor_unreachable {
+            if self.logged_at.take().is_some() {
+                tracing::info!(dir = %dir.display(), "the spool's volume can meet its free-space floor again");
+            }
+            return false;
+        }
+        if self
+            .logged_at
+            .is_some_and(|at| at.elapsed() < FLOOR_ALARM_REPEAT)
+        {
+            return false;
+        }
+        self.logged_at = Some(Instant::now());
+        tracing::error!(
+            dir = %dir.display(),
+            free_bytes = sweep.free_bytes.unwrap_or(0),
+            min_free_bytes,
+            spool_bytes = sweep.bytes,
+            "volume is below spool_min_free_bytes and emptying the spool would not fix it; \
+             keeping the spooled calls. Free some space, or lower the floor"
+        );
+        true
     }
 }
 
@@ -229,7 +276,8 @@ pub(crate) fn enforce<E>(
 
     let mut free = measure(dir, free_space);
     let mut floor_evicted = 0u64;
-    if min_free_bytes > 0 {
+    let floor_unreachable = free.is_some_and(|f| f.saturating_add(total) < min_free_bytes);
+    if min_free_bytes > 0 && !floor_unreachable {
         if let Some(free) = free.as_mut() {
             while next < entries.len() && *free < min_free_bytes {
                 let entry = &entries[next];
@@ -248,6 +296,7 @@ pub(crate) fn enforce<E>(
         floor_evicted,
         bytes: total,
         free_bytes: free,
+        floor_unreachable,
     }
 }
 
@@ -262,6 +311,23 @@ mod tests {
         // Nothing to assert about the number itself; that it is not absurd is
         // the whole claim.
         assert!(free > 0, "temp dir reports {free} bytes free");
+    }
+
+    #[test]
+    fn the_floor_alarm_speaks_once_until_it_clears() {
+        let mut alarm = FloorAlarm::default();
+        let dir = Path::new("spool");
+        let bad = Sweep {
+            floor_unreachable: true,
+            ..Sweep::default()
+        };
+        assert!(
+            alarm.check(&bad, dir, 1),
+            "at the first sweep, so at startup"
+        );
+        assert!(!alarm.check(&bad, dir, 1), "not every 30 s");
+        assert!(!alarm.check(&Sweep::default(), dir, 1));
+        assert!(alarm.check(&bad, dir, 1), "again when it comes back");
     }
 
     #[test]

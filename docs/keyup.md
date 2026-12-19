@@ -186,12 +186,23 @@ voice frame is dropped earlier still, by `[recorder] min_voice_frames`.
 | server answer | what trunkd does |
 | --- | --- |
 | `Call imported successfully.` / `duplicate call rejected` | done |
-| `incomplete call data: …` | dropped, with an error log |
+| `incomplete call data: …` | moved to `spool/quarantine/`, with an error log; not retried |
 | `401 invalid key` | logged once, spooled, 60 s back-off |
 | anything else (5xx, timeouts, server down) | spooled and retried |
 
+**Priority.** Calls are sent with `priority=live`, including spooled calls that started up to an hour
+ago or whose start time is impossible (before 2000 or in the future: the recorder's clock was wrong).
+An older spooled call goes up as `priority=backlog`. Keyup stores it at once but transcribes it
+after live traffic, announces no page for it, does not export it, and leaves it out of webhooks scoped
+to `live`. By default Keyup would not announce a page for a call over 30 minutes old or export one
+over 60 anyway, which is why the limit is an hour. Recent spooled calls drain before older ones. A
+`429` or `507` pauses uploads for its `Retry-After`; when it refuses a backlog call, only backlog calls
+wait, and live uploads continue. Should Keyup go on refusing them, old calls are sent as `live` after
+all, with a warning in the log: while they fill more than half of `spool_cap_bytes` (until under a
+quarter), or after four hours without one being accepted (until none is left).
+
 The spool is `spool/YYYY/MM/DD/<call>.mp3` + `.json` (a trunk-recorder-style sidecar, so a file
-ingest that reads trunk-recorder output can read it too), retried oldest-first every 30 s, capped
+ingest that reads trunk-recorder output can read it too), retried every 30 s, oldest first, capped
 at `spool_cap_bytes` and floored at `spool_min_free_bytes` of free space on the volume. See
 [operations.md](operations.md#the-spool).
 

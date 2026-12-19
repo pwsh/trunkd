@@ -20,13 +20,16 @@
 //!   moves it to `<spool>/quarantine/` ([`Spool::quarantine`]).
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use trunkd_call::{encode_audio, AudioFormat, FinishedCall};
+use trunkd_call::{encode_audio, encode_wav, AudioFormat, FinishedCall};
 use trunkd_core::chan::BoundedReceiver;
 use trunkd_core::{Metric, Metrics};
+use trunkd_supervisor::{restart_on_panic, ThreadEnd};
 
+use crate::disk::{FloorAlarm, Sweep};
 use crate::spool::{call_from_sidecar, Spool, SpoolEntry};
 use crate::UplinkConfig;
 
@@ -51,6 +54,26 @@ pub(crate) const QUARANTINE_AFTER: u32 = 5;
 /// failures in a row: past that the endpoint itself is the likelier problem.
 const DRAIN_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
+/// A spooled call that started longer ago than this goes up as `backlog`.
+///
+/// Keyup treats the class as "archive, not news": it never announces a page
+/// for a backlog call and never exports one, and it transcribes it after live
+/// traffic. Live calls get a page announced up to 30 minutes after they start
+/// and are exported up to 60 (`EXPORT_MAX_AGE_MINUTES`), so a shorter limit
+/// here would cost a call drained after a brief outage both of those.
+const BACKLOG_AFTER_MS: i64 = 60 * 60 * 1000;
+
+/// The earliest start time Keyup believes: 2000-01-01T00:00:00Z.
+const MIN_CALL_MS: i64 = 946_684_800_000;
+
+/// Old calls go up as live once Keyup has refused every backlog call for this
+/// long.
+///
+/// Until then they exist only on this recorder. Four hours is longer than an
+/// operator's pause for maintenance or a backlog queue working itself off, and
+/// far shorter than the days a spool takes to reach its cap.
+const BACKLOG_REFUSED_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
+
 /// Every counter the uplink publishes, resolved once at startup.
 #[derive(Clone)]
 pub(crate) struct UplinkMetrics {
@@ -65,6 +88,9 @@ pub(crate) struct UplinkMetrics {
     pub spooled_on_pressure: Metric,
     pub quarantined: Metric,
     pub circuit_open: Metric,
+    pub floor_unreachable: Metric,
+    pub worker_panics: Metric,
+    pub sync_failures: Metric,
 }
 
 impl UplinkMetrics {
@@ -81,6 +107,9 @@ impl UplinkMetrics {
             spooled_on_pressure: metrics.counter("uplink.spooled_on_pressure"),
             quarantined: metrics.counter("uplink.spool_quarantined"),
             circuit_open: metrics.gauge("uplink.circuit_open"),
+            floor_unreachable: metrics.gauge("uplink.spool_floor_unreachable"),
+            worker_panics: metrics.counter("uplink.worker_panics"),
+            sync_failures: metrics.counter("uplink.spool_sync_failures"),
         }
     }
 }
@@ -94,8 +123,9 @@ pub(crate) enum Attempt {
     Duplicate,
     /// One of Keyup's documented refusals of the call itself
     /// (`incomplete call data: …`, a backlog push's `no_call_time`): the same
-    /// bytes will never be accepted. Logged and dropped — the only failure
-    /// that deletes a call.
+    /// bytes will not be accepted as they are. Logged and quarantined at once,
+    /// live or spooled: the same words also cover a wrong clock and a fault on
+    /// Keyup's side, so they are never a reason to delete a call.
     Permanent(String),
     /// `invalid key` / HTTP 401 / 403. A configuration error; the call is
     /// spooled and the uplink backs off rather than hammering the endpoint.
@@ -131,15 +161,15 @@ pub(crate) fn classify(status: u16, body: &str) -> Attempt {
 /// The one place an answer from the call-upload endpoint becomes a decision.
 ///
 /// Keyup answers with literal bodies (`app.api.call_upload`, docs/RECORDERS.md),
-/// and only the answers it documents as final may cost a call:
+/// and only the answers that mean Keyup has the call delete it here:
 ///
 /// | status | body | [`Attempt`] | the call |
 /// |---|---|---|---|
 /// | 429, 507 | any | `Throttled` (`Retry-After`, clamped 5–600 s) | spooled, uploads pause |
 /// | 401, 403 | any | `Auth` | spooled, uploads back off |
 /// | any | `invalid key` | `Auth` | spooled, uploads back off |
-/// | 200, 400 | `incomplete call data: …` | `Permanent` | **deleted** |
-/// | 400 | JSON `"error": "no_call_time"` | `Permanent` | **deleted** |
+/// | 200, 400 | `incomplete call data: …` | `Permanent` | quarantined |
+/// | 400 | JSON `"error": "no_call_time"` | `Permanent` | quarantined |
 /// | 2xx | `duplicate call rejected` | `Duplicate` | deleted (Keyup has it) |
 /// | 2xx | anything else | `Uploaded` | deleted (Keyup has it) |
 /// | 408, 5xx | any | `Retry` | spooled; a live one opens the circuit |
@@ -190,6 +220,19 @@ fn json_error(body: &str) -> Option<&'static str> {
     }
 }
 
+/// The format a spooled audio file was written in, by its extension: the
+/// configured format may have changed since. `None` for one trunkd never writes.
+fn spooled_format(audio: &Path, current: AudioFormat) -> Option<AudioFormat> {
+    match audio.extension()?.to_str()? {
+        "wav" => Some(AudioFormat::Wav),
+        "mp3" => Some(match current {
+            AudioFormat::Mp3 { .. } => current,
+            AudioFormat::Wav => AudioFormat::default(),
+        }),
+        _ => None,
+    }
+}
+
 /// What "the same answer" means when counting a spooled call's failures: the
 /// status for an HTTP answer, one bucket for every transport failure (whose
 /// wording varies from one timeout to the next).
@@ -197,6 +240,25 @@ fn answer_signature(msg: &str) -> &str {
     match msg.strip_prefix("HTTP ") {
         Some(rest) => rest.split(':').next().unwrap_or(rest),
         None => "transport",
+    }
+}
+
+fn in_future(until: Option<Instant>) -> bool {
+    until.is_some_and(|u| u > Instant::now())
+}
+
+/// Read one file of a spooled call; `None` means "skip the call this pass".
+/// A file that vanished (evicted, or swept up by an operator) is no news;
+/// anything else is worth a line.
+fn read_spooled(path: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %path.display(), error = %e, "cannot read a spooled call; leaving it for the next drain");
+            }
+            None
+        }
     }
 }
 
@@ -278,6 +340,15 @@ pub(crate) struct Worker {
     auth_backoff_until: Option<Instant>,
     /// Set while Keyup's flow control has asked us to wait (`429`/`507`).
     throttle_until: Option<Instant>,
+    /// The same for a refusal of a `backlog` call, which pauses only those:
+    /// Keyup refuses backlog early and often while it still takes live calls.
+    backlog_throttle_until: Option<Instant>,
+    /// When Keyup began refusing backlog calls, if it has taken none since.
+    backlog_refused_since: Option<Instant>,
+    /// [`BACKLOG_REFUSED_LIMIT`]; a field so a test need not wait for hours.
+    backlog_refusal_limit: Duration,
+    /// Old calls are going up as live: see [`Worker::choose_backlog_class`].
+    backlog_as_live: bool,
     /// The key error is logged once per backoff window, not once per call.
     auth_logged: bool,
     /// True once the producer side is gone; the loop finishes and exits.
@@ -292,6 +363,11 @@ pub(crate) struct Worker {
     /// Spooled calls whose last drain attempt failed, by sidecar path. They
     /// are retried after every other entry.
     failures: HashMap<PathBuf, EntryFailures>,
+    /// Says so when the volume is under its floor and the spool is not why.
+    floor_alarm: FloorAlarm,
+    /// The spooled call the drain is working on. Still set after a panic, it
+    /// names the call that caused it.
+    in_hand: Option<SpoolEntry>,
 }
 
 impl Worker {
@@ -321,6 +397,10 @@ impl Worker {
             spool,
             metrics,
             throttle_until: None,
+            backlog_throttle_until: None,
+            backlog_refused_since: None,
+            backlog_refusal_limit: BACKLOG_REFUSED_LIMIT,
+            backlog_as_live: false,
             auth_backoff_until: None,
             auth_logged: false,
             disconnected: false,
@@ -328,16 +408,36 @@ impl Worker {
             accepted: 0,
             accepted_at_last_pass: 0,
             failures: HashMap::new(),
+            floor_alarm: FloorAlarm::default(),
+            in_hand: None,
+        }
+    }
+
+    /// The worker thread: [`Worker::run`], restarted if it panics.
+    ///
+    /// When it keeps panicking, the queued calls go to the spool and the
+    /// thread ends. [`crate::KeyupUplink::is_alive`] says so, and the recorder
+    /// exits for the service manager to restart.
+    pub(crate) fn run_restarting(mut self, rx: BoundedReceiver<FinishedCall>, overflow: &Overflow) {
+        let panics = self.metrics.worker_panics.clone();
+        let end = restart_on_panic("trunkd-uplink", &panics, || self.run(&rx));
+        if end == ThreadEnd::GaveUp {
+            while let Ok(call) = rx.try_recv() {
+                overflow.store(&call, "uplink worker gone");
+            }
         }
     }
 
     /// Run until the queue's sender is dropped.
-    pub(crate) fn run(mut self, rx: BoundedReceiver<FinishedCall>) {
+    fn run(&mut self, rx: &BoundedReceiver<FinishedCall>) {
+        if let Some(entry) = self.in_hand.take() {
+            self.quarantine(&entry, "the uplink worker panicked on it");
+        }
         self.sweep_spool();
         let mut next_drain = Instant::now() + self.cfg.drain_interval;
         loop {
             if Instant::now() >= next_drain {
-                self.drain(&rx);
+                self.drain(rx);
                 // On the timer, not only after a store: the volume can fill up
                 // from something that is not this process, and a spool that is
                 // never written to would otherwise never be re-examined.
@@ -360,9 +460,37 @@ impl Worker {
         tracing::debug!("uplink worker stopped");
     }
 
+    /// [`Worker::upload_live`], keeping the call if that panics: it exists
+    /// nowhere else yet. The panic then goes on to restart the worker.
+    ///
+    /// The spool gives the call one more try. A call that panics the drain too
+    /// is quarantined ([`Worker::run`]), so it cannot loop.
+    fn handle(&mut self, mut call: FinishedCall) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| self.upload_live(&mut call)));
+        let Err(panic) = outcome else {
+            return;
+        };
+        if !self.spool.holds(&call) {
+            // WAV whatever the config says: the MP3 encoder may be what
+            // panicked.
+            let audio = (!call.pcm.is_empty()).then(|| encode_wav(&call.pcm));
+            match self.spool.store(&call, audio.as_deref(), "wav") {
+                Ok(_) => {
+                    self.metrics.spooled.inc();
+                    tracing::warn!(call = %call.audio_stem(), "the uplink worker panicked on a live call; spooled for one retry");
+                }
+                Err(e) => {
+                    self.metrics.failed.inc();
+                    tracing::error!(call = %call.audio_stem(), error = %e, "the uplink worker panicked on a live call and could not spool it; it is lost");
+                }
+            }
+        }
+        resume_unwind(panic);
+    }
+
     /// Encode, offer to Broadcastify, upload to Keyup, and spool one freshly
     /// finished call.
-    fn handle(&mut self, mut call: FinishedCall) {
+    fn upload_live(&mut self, call: &mut FinishedCall) {
         let format = self.cfg.audio_format;
         let audio = if call.pcm.is_empty() {
             // Encrypted (metadata-only) calls have no audio by design.
@@ -388,20 +516,23 @@ impl Worker {
             let now_ms = trunkd_core::Timestamp::now().unix_millis();
             call.broadcastify =
                 self.broadcastify
-                    .attempt(&call, audio.as_deref(), self.cfg.hold.is_held(), now_ms);
+                    .attempt(call, audio.as_deref(), self.cfg.hold.is_held(), now_ms);
         }
-        self.deliver(&call, audio.as_deref(), true);
+        self.deliver(call, audio.as_deref(), format, true, false);
     }
 
     /// Upload one call, spooling it if that is the right answer.
     ///
     /// `spool_on_failure` is false when the call *came from* the spool: it is
-    /// already on disk and must not be written twice.
+    /// already on disk and must not be written twice. `format` is what `audio`
+    /// is encoded as. `backlog` sends the call in Keyup's backlog class.
     fn deliver(
         &mut self,
         call: &FinishedCall,
         audio: Option<&[u8]>,
+        format: AudioFormat,
         spool_on_failure: bool,
+        backlog: bool,
     ) -> Attempt {
         // Uploads held (`spool_only`, or a runtime hold from keyup or the
         // panel): the call goes to disk without a socket being opened. Checked
@@ -438,7 +569,7 @@ impl Worker {
             return Attempt::Retry("Keyup is failing".to_owned());
         }
 
-        let attempt = self.post(call, audio);
+        let attempt = self.post(call, audio, format, backlog);
         match &attempt {
             Attempt::Uploaded => {
                 self.accepted += 1;
@@ -466,7 +597,10 @@ impl Worker {
                 // Keyup read the call and answered: it is up.
                 self.close_circuit();
                 self.metrics.failed.inc();
-                tracing::error!(call = %call.audio_stem(), reason = %msg, "call rejected permanently");
+                tracing::error!(call = %call.audio_stem(), reason = %msg, "Keyup refused the call for good");
+                if spool_on_failure {
+                    self.quarantine_live(call, audio);
+                }
             }
             Attempt::Auth(msg) => {
                 self.begin_auth_backoff(msg);
@@ -490,6 +624,16 @@ impl Worker {
                 } else {
                     tracing::warn!(call = %call.audio_stem(), reason = %msg, "spooled call refused again");
                 }
+            }
+            Attempt::Throttled(wait) if backlog => {
+                // An answer, so Keyup is up: live calls must not wait for a
+                // backlog slot to prove it.
+                self.close_circuit();
+                tracing::info!(
+                    wait_s = wait.as_secs(),
+                    "Keyup is not taking backlog calls now; they wait in the spool, live uploads continue"
+                );
+                self.backlog_throttle_until = Some(Instant::now() + *wait);
             }
             Attempt::Throttled(wait) => {
                 if self.throttle_until.is_none_or(|u| u <= Instant::now()) {
@@ -528,14 +672,26 @@ impl Worker {
     }
 
     /// One POST. Transport failures are retryable by definition.
-    fn post(&self, call: &FinishedCall, audio: Option<&[u8]>) -> Attempt {
+    fn post(
+        &self,
+        call: &FinishedCall,
+        audio: Option<&[u8]>,
+        format: AudioFormat,
+        backlog: bool,
+    ) -> Attempt {
+        #[cfg(test)]
+        assert_ne!(call.talkgroup, tests::PANIC_TALKGROUP, "injected");
         let (content_type, body) = crate::multipart::build_multipart_with_priority(
             call,
             &self.cfg.api_key,
             self.cfg.system_id,
             audio,
-            self.cfg.audio_format,
-            &self.cfg.priority,
+            format,
+            if backlog {
+                "backlog"
+            } else {
+                &self.cfg.priority
+            },
         );
         match self
             .agent
@@ -576,10 +732,73 @@ impl Worker {
                 tracing::error!(call = %call.audio_stem(), error = %e, "could not spool call");
             }
         }
-        self.sweep_spool();
+        let sweep = self.spool.enforce_after_store();
+        self.report_sweep(sweep);
     }
 
-    /// Retry spooled calls, oldest first.
+    /// Keep a live call Keyup refused, out of the drain's way.
+    fn quarantine_live(&mut self, call: &FinishedCall, audio: Option<&[u8]>) {
+        let ext = self.cfg.audio_format.extension();
+        match self.spool.store_quarantined(call, audio, ext) {
+            Ok(_) => self.metrics.quarantined.inc(),
+            Err(e) => {
+                tracing::error!(call = %call.audio_stem(), error = %e, "could not quarantine a refused call; it is lost")
+            }
+        }
+        let sweep = self.spool.enforce_after_store();
+        self.report_sweep(sweep);
+    }
+
+    /// Decide whether old calls go up as `backlog` (the rule) or as live (the
+    /// way out when Keyup will not take them as backlog).
+    ///
+    /// Keyup may refuse backlog for as long as it likes: paused by its
+    /// operator, its backlog queue full, its transcription too far behind. The
+    /// spool is then the only copy, and its cap deletes the oldest calls. So
+    /// once Keyup is refusing, old calls go up as live while they fill over
+    /// half the cap (until they are under a quarter), or once it has refused
+    /// for [`BACKLOG_REFUSED_LIMIT`] (until none is left). A spool that is
+    /// merely full, with Keyup taking the backlog, changes nothing: sending it
+    /// as live would be no faster and would crowd out the live calls.
+    fn choose_backlog_class(&mut self, spooled_bytes: u64) {
+        let refused_for = self.backlog_refused_since.map(|at| at.elapsed());
+        let cap = self.cfg.spool_cap_bytes;
+        let full = if self.backlog_as_live {
+            cap / 4
+        } else {
+            cap / 2
+        };
+        let as_live =
+            refused_for.is_some_and(|d| d >= self.backlog_refusal_limit || spooled_bytes > full);
+        if as_live && !self.backlog_as_live {
+            tracing::warn!(
+                refused_for_s = refused_for.unwrap_or_default().as_secs(),
+                spooled_bytes,
+                cap_bytes = cap,
+                "Keyup keeps refusing backlog calls; sending old spooled calls as live before the spool has to drop them"
+            );
+        } else if !as_live && self.backlog_as_live {
+            tracing::info!("old spooled calls go up as backlog again");
+        }
+        self.backlog_as_live = as_live;
+    }
+
+    /// Whether a spooled call is old enough to go up as `backlog`. A recorder
+    /// configured for any class but `live` already chose; that stands.
+    ///
+    /// A start time Keyup would call out of range came from a broken clock and
+    /// says nothing about the call's age. Keyup files such a call under its
+    /// arrival time when it is live and refuses it as backlog, so it is not
+    /// old. One stamped in the future never is.
+    fn is_old(&self, entry: &SpoolEntry, now_ms: i64) -> bool {
+        self.cfg.priority == "live"
+            && entry
+                .started_at_ms()
+                .is_some_and(|at| at >= MIN_CALL_MS && now_ms - at > BACKLOG_AFTER_MS)
+    }
+
+    /// Retry spooled calls: the recent ones, then the backlog, each oldest
+    /// first.
     ///
     /// A pass that has got nothing through stops at the first failure — the
     /// server is still down, and walking the whole spool into a dead endpoint
@@ -598,6 +817,12 @@ impl Worker {
         let mut entries = self.spool.entries();
         let present: HashSet<&Path> = entries.iter().map(|e| e.json.as_path()).collect();
         self.failures.retain(|p, _| present.contains(p.as_path()));
+        let now_ms = trunkd_core::Timestamp::now().unix_millis();
+        if !entries.iter().any(|e| self.is_old(e, now_ms)) {
+            self.backlog_refused_since = None;
+        }
+        let spooled_bytes = entries.iter().map(|e| e.bytes).sum();
+        self.choose_backlog_class(spooled_bytes);
         if entries.is_empty() {
             // Nothing to probe with: let the next live call be the probe.
             self.close_circuit();
@@ -605,14 +830,16 @@ impl Worker {
             return;
         }
         // Stable, so each group stays oldest-first: entries that have not
-        // failed yet, then the ones that have.
-        entries.sort_by_key(|e| self.failures.contains_key(&e.json));
+        // failed yet, then the ones that have. Within each, calls still recent
+        // enough for a page or an export go before the backlog.
+        entries.sort_by_key(|e| (self.failures.contains_key(&e.json), self.is_old(e, now_ms)));
         tracing::debug!(pending = entries.len(), "draining spool");
 
         let accepted_before = self.accepted_at_last_pass;
         let mut failed: Vec<(SpoolEntry, String)> = Vec::new();
         let mut consecutive = 0u32;
         for entry in entries {
+            self.in_hand = None;
             // Live calls take priority over the backlog.
             loop {
                 match rx.try_recv() {
@@ -625,32 +852,62 @@ impl Worker {
                 }
             }
 
-            let Ok(text) = std::fs::read_to_string(&entry.json) else {
-                // Vanished (evicted, or swept up by an operator) — nothing to do.
+            let now_ms = trunkd_core::Timestamp::now().unix_millis();
+            let backlog = self.is_old(&entry, now_ms) && !self.backlog_as_live;
+            if backlog && in_future(self.backlog_throttle_until) {
+                continue;
+            }
+            self.in_hand = Some(entry.clone());
+            // A file that will not read is left for the next pass, never
+            // posted around: Keyup would refuse the call for the missing part.
+            let Some(text) = read_spooled(&entry.json) else {
                 continue;
             };
-            let Some(call) = call_from_sidecar(&text) else {
-                tracing::error!(path = %entry.json.display(), "unreadable spool sidecar; deleting");
-                self.spool.remove(&entry);
+            let Some(call) = std::str::from_utf8(&text).ok().and_then(call_from_sidecar) else {
+                self.quarantine(&entry, "its sidecar is not readable JSON");
                 continue;
             };
-            let audio = entry
-                .audio
-                .as_ref()
-                .and_then(|p| std::fs::read(p).ok())
-                .filter(|b| !b.is_empty());
-
-            let (msg, keyup_down) = match self.deliver(&call, audio.as_deref(), false) {
-                Attempt::Uploaded | Attempt::Duplicate | Attempt::Permanent(_) => {
-                    self.spool.remove(&entry);
-                    self.failures.remove(&entry.json);
-                    consecutive = 0;
-                    continue;
+            let mut format = self.cfg.audio_format;
+            let audio = match &entry.audio {
+                None => None,
+                Some(path) => {
+                    let Some(bytes) = read_spooled(path) else {
+                        continue;
+                    };
+                    if bytes.is_empty() {
+                        self.quarantine(&entry, "its audio file is empty");
+                        continue;
+                    }
+                    format = spooled_format(path, format).unwrap_or(format);
+                    Some(bytes)
                 }
-                Attempt::Auth(_) | Attempt::Throttled(_) | Attempt::Held => break,
-                Attempt::Retry(msg) => (msg, true),
-                Attempt::Rejected(msg) => (msg, false),
             };
+
+            let (msg, keyup_down) =
+                match self.deliver(&call, audio.as_deref(), format, false, backlog) {
+                    Attempt::Uploaded | Attempt::Duplicate => {
+                        if backlog {
+                            self.backlog_refused_since = None;
+                        }
+                        self.spool.remove(&entry);
+                        self.failures.remove(&entry.json);
+                        consecutive = 0;
+                        continue;
+                    }
+                    Attempt::Permanent(msg) => {
+                        self.quarantine(&entry, &msg);
+                        consecutive = 0;
+                        continue;
+                    }
+                    Attempt::Throttled(_) if backlog && !in_future(self.throttle_until) => {
+                        self.backlog_refused_since.get_or_insert_with(Instant::now);
+                        self.choose_backlog_class(spooled_bytes);
+                        continue;
+                    }
+                    Attempt::Auth(_) | Attempt::Throttled(_) | Attempt::Held => break,
+                    Attempt::Retry(msg) => (msg, true),
+                    Attempt::Rejected(msg) => (msg, false),
+                };
             consecutive += 1;
             let taking_calls = self.accepted > accepted_before;
             if !taking_calls && keyup_down {
@@ -661,6 +918,8 @@ impl Worker {
                 break;
             }
         }
+
+        self.in_hand = None;
 
         // Counted only when Keyup took some other call since the last pass:
         // then the refusal is about this call, not about Keyup being down.
@@ -694,23 +953,29 @@ impl Worker {
         if rec.count < QUARANTINE_AFTER {
             return;
         }
-        let attempts = rec.count;
+        let reason = format!("failed {} times while Keyup takes others: {msg}", rec.count);
+        self.quarantine(&entry, &reason);
+    }
+
+    /// Move a spooled call aside; it is counted, logged, and never deleted
+    /// here (the cap and the floor evict quarantined calls first).
+    fn quarantine(&mut self, entry: &SpoolEntry, reason: &str) {
         self.failures.remove(&entry.json);
-        match self.spool.quarantine(&entry) {
+        match self.spool.quarantine(entry) {
             Ok(dest) => {
                 self.metrics.quarantined.inc();
                 tracing::warn!(
                     call = %entry.json.display(),
-                    attempts,
-                    reason = %msg,
+                    reason,
                     to = %dest.display(),
-                    "spooled call keeps failing while Keyup takes others; quarantined"
+                    "spooled call quarantined"
                 );
             }
             Err(e) => tracing::error!(
                 call = %entry.json.display(),
+                reason,
                 error = %e,
-                "could not quarantine a failing spooled call; it stays in the spool"
+                "could not quarantine a spooled call; it stays in the spool"
             ),
         }
     }
@@ -742,10 +1007,20 @@ impl Worker {
 
     /// Enforce both storage limits and publish what they saw.
     ///
-    /// Cheap enough to run after every store *and* on the drain timer: one
-    /// directory walk (which the drain already does) plus one `statvfs`.
-    fn sweep_spool(&self) {
+    /// Walks the whole spool, so it runs at startup and on the drain timer; a
+    /// store uses [`Spool::enforce_after_store`], which does not.
+    fn sweep_spool(&mut self) {
+        self.metrics.quarantined.add(self.spool.quarantine_strays());
         let sweep = self.spool.enforce_limits();
+        self.report_sweep(sweep);
+    }
+
+    fn report_sweep(&mut self, sweep: Sweep) {
+        self.floor_alarm
+            .check(&sweep, self.spool.dir(), self.cfg.spool_min_free_bytes);
+        self.metrics
+            .floor_unreachable
+            .set(u64::from(sweep.floor_unreachable));
         if sweep.cap_evicted > 0 {
             self.metrics.spool_evicted.add(sweep.cap_evicted);
             tracing::warn!(
@@ -1026,9 +1301,9 @@ mod tests {
     }
 
     #[test]
-    fn only_keyups_documented_refusals_delete_a_call() {
-        // (status, body, verdict). `permanent`, `uploaded` and `duplicate` are
-        // the only verdicts that let a call leave the spool.
+    fn only_keyups_documented_answers_settle_a_call() {
+        // (status, body, verdict). `uploaded` and `duplicate` delete the
+        // spooled copy, `permanent` quarantines it; the rest leave it there.
         let table: &[(u16, &str, &str)] = &[
             (200, "Call imported successfully.", "uploaded"),
             (200, "ok", "uploaded"),
@@ -1347,5 +1622,547 @@ mod tests {
         uplink.shutdown();
         assert_eq!(stats.uploaded, 0);
         assert!(spool.quarantined().is_empty());
+    }
+
+    /// A server that keeps every request's text and answers with `respond`.
+    fn recording_server(
+        respond: Responder,
+    ) -> (CountingServer, Arc<std::sync::Mutex<Vec<String>>>) {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let l = log.clone();
+        let server = CountingServer::start_with(Box::new(move |n, req| {
+            l.lock().unwrap().push(req.to_owned());
+            respond(n, req)
+        }));
+        (server, log)
+    }
+
+    fn accept_all() -> Responder {
+        Box::new(|_, _| (200, "Call imported successfully.".into()))
+    }
+
+    /// One multipart field, as it appears on the wire.
+    fn has_field(req: &str, name: &str, value: &str) -> bool {
+        req.contains(&format!("name=\"{name}\"\r\n\r\n{value}\r\n"))
+    }
+
+    /// Posting a call on this talkgroup panics, live or drained.
+    pub(super) const PANIC_TALKGROUP: u32 = 65_000;
+
+    const OLD: i64 = 1_788_012_000_123;
+
+    #[test]
+    fn a_spooled_call_keyup_refuses_is_quarantined_with_its_audio() {
+        let server = CountingServer::start_with(Box::new(|_, _| {
+            (400, "incomplete call data: dateTime out of range".into())
+        }));
+        let dir = TempDir::new("refused-drain");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        spool
+            .store(&call_at(OLD, 52101), Some(&[1u8; 64]), "wav")
+            .expect("store");
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        assert!(wait_for(|| spool.entries().is_empty()));
+        assert!(wait_for(|| uplink.stats().quarantined == 1));
+        uplink.shutdown();
+        let q = spool.quarantined();
+        assert_eq!(q.len(), 1, "moved, not deleted");
+        assert!(q[0].audio.is_some(), "with its audio");
+        assert_eq!(server.seen(), 1, "and not retried");
+    }
+
+    #[test]
+    fn a_live_call_keyup_refuses_is_quarantined_with_its_audio() {
+        let server = CountingServer::start_with(Box::new(|_, _| {
+            (400, "incomplete call data: dateTime out of range".into())
+        }));
+        let dir = TempDir::new("refused-live");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        uplink.submit(call_at(OLD, 52101));
+        assert!(wait_for(|| uplink.stats().quarantined == 1));
+        uplink.shutdown();
+        assert!(spool.entries().is_empty(), "nothing for the drain to retry");
+        let q = spool.quarantined();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].audio.is_some(), "with its audio");
+        assert_eq!(server.seen(), 1);
+    }
+
+    #[test]
+    fn a_spooled_call_with_empty_audio_is_quarantined_without_a_request() {
+        let server = CountingServer::start();
+        let dir = TempDir::new("empty-audio");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        spool
+            .store(&call_at(OLD, 52101), Some(&[1u8; 64]), "wav")
+            .expect("store");
+        let audio = spool.entries()[0].audio.clone().expect("audio");
+        std::fs::write(&audio, b"").expect("truncate");
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        assert!(wait_for(|| spool.entries().is_empty()));
+        uplink.shutdown();
+        assert_eq!(server.seen(), 0, "never posted without its audio");
+        assert_eq!(spool.quarantined().len(), 1);
+        assert_eq!(metrics.counter("uplink.spool_quarantined").get(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spooled_call_whose_audio_cannot_be_read_waits_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (server, log) = recording_server(accept_all());
+        let dir = TempDir::new("unreadable-audio");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        spool
+            .store(&call_at(OLD, 52101), Some(&[1u8; 64]), "wav")
+            .expect("store");
+        let audio = spool.entries()[0].audio.clone().expect("audio");
+        let mode = |m| std::fs::set_permissions(&audio, std::fs::Permissions::from_mode(m));
+        mode(0o000).expect("chmod");
+        if std::fs::read(&audio).is_ok() {
+            return; // root reads everything: nothing to test
+        }
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(server.seen(), 0, "never posted without its audio");
+        assert_eq!(spool.entries().len(), 1, "and still in the spool");
+        mode(0o600).expect("chmod");
+        assert!(wait_for(|| spool.entries().is_empty()), "then it drains");
+        uplink.shutdown();
+        assert!(log.lock().unwrap()[0].contains("name=\"audio\""));
+    }
+
+    #[test]
+    fn spooled_audio_is_labelled_by_its_own_format() {
+        let (server, log) = recording_server(accept_all());
+        let dir = TempDir::new("format-change");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        // Spooled as MP3; the recorder now runs with WAV (`uplink_for`).
+        spool
+            .store(&call_at(OLD, 52101), Some(&[1u8; 64]), "mp3")
+            .expect("store");
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        assert!(wait_for(|| server.seen() == 1));
+        uplink.shutdown();
+        let req = log.lock().unwrap()[0].clone();
+        assert!(has_field(&req, "audioType", "audio/mpeg"), "{req}");
+        assert!(req.contains(&format!("{OLD}.mp3")));
+        assert!(!req.contains("audio/wav"));
+    }
+
+    #[test]
+    fn an_unparseable_sidecar_is_quarantined_with_its_audio() {
+        let server = CountingServer::start();
+        let dir = TempDir::new("bad-sidecar");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        // Zero-length (power loss), truncated, and not even UTF-8.
+        for (i, text) in [&b""[..], &b"{\"short_name\": \"Ex"[..], &b"\xff\xfe"[..]]
+            .iter()
+            .enumerate()
+        {
+            let call = call_at(OLD + i as i64 * 10_000, 52101);
+            spool.store(&call, Some(&[1u8; 64]), "wav").expect("store");
+            let json = dir.0.join(format!("2026/08/29/{}.json", call.audio_stem()));
+            std::fs::write(json, text).expect("corrupt");
+        }
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        assert!(wait_for(|| spool.entries().is_empty()));
+        uplink.shutdown();
+        assert_eq!(server.seen(), 0);
+        let q = spool.quarantined();
+        assert_eq!(q.len(), 3);
+        assert!(q.iter().all(|e| e.audio.is_some()), "with their audio");
+        assert_eq!(metrics.counter("uplink.spool_quarantined").get(), 3);
+    }
+
+    fn minutes_ago(n: i64) -> i64 {
+        trunkd_core::Timestamp::now().unix_millis() - n * 60_000
+    }
+
+    #[test]
+    fn only_old_spooled_calls_drain_as_backlog() {
+        let (server, log) = recording_server(accept_all());
+        let dir = TempDir::new("priority");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        for (at, tg) in [(OLD, 1), (minutes_ago(61), 2), (minutes_ago(55), 3)] {
+            spool
+                .store(&call_at(at, tg), Some(&[1u8; 64]), "wav")
+                .expect("store");
+        }
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        // A live call is live whatever its own stamp says.
+        uplink.submit(call_at(OLD, 4));
+        assert!(wait_for(|| uplink.stats().uploaded == 4));
+        uplink.shutdown();
+        let log = log.lock().unwrap();
+        for (tg, want) in [(1, "backlog"), (2, "backlog"), (3, "live"), (4, "live")] {
+            let req = log
+                .iter()
+                .find(|r| has_field(r, "talkgroup", &tg.to_string()))
+                .expect("uploaded");
+            assert!(has_field(req, "priority", want), "talkgroup {tg}: {want}");
+        }
+        // Keyup only announces pages and exports for recent live-band calls,
+        // so the recent one must not wait out the old ones.
+        let order: Vec<_> = [3, 1]
+            .iter()
+            .map(|tg| {
+                log.iter()
+                    .position(|r| has_field(r, "talkgroup", &tg.to_string()))
+            })
+            .collect();
+        assert!(order[0] < order[1], "the recent call drains first");
+    }
+
+    #[test]
+    fn a_spooled_call_stamped_by_a_broken_clock_drains_as_live() {
+        // Booted without NTP: 1970, the end of 1999, and two days ahead.
+        // Then the first second Keyup believes.
+        let y2k = 946_684_800_000;
+        let stamps = [
+            (3_600_000, "live"),
+            (y2k - 1, "live"),
+            (minutes_ago(-2 * 24 * 60), "live"),
+            (y2k, "backlog"),
+        ];
+        let (server, log) = recording_server(accept_all());
+        let dir = TempDir::new("broken-clock");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        for (tg, (at, _)) in (1..).zip(stamps) {
+            spool
+                .store(&call_at(at, tg), Some(&[1u8; 64]), "wav")
+                .expect("store");
+        }
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        assert!(wait_for(|| uplink.stats().uploaded == 4));
+        uplink.shutdown();
+        let log = log.lock().unwrap();
+        for (tg, (at, want)) in (1..).zip(stamps) {
+            let tg: u32 = tg;
+            let req = log
+                .iter()
+                .find(|r| has_field(r, "talkgroup", &tg.to_string()))
+                .expect("uploaded");
+            assert!(has_field(req, "priority", want), "started at {at}: {want}");
+        }
+    }
+
+    #[test]
+    fn a_backlog_429_pauses_the_backlog_and_nothing_else() {
+        let (server, log) = recording_server(Box::new(|_, req| {
+            if has_field(req, "priority", "backlog") {
+                (429, r#"{"error":"queue_full","class":"backlog"}"#.into())
+            } else {
+                (200, "Call imported successfully.".into())
+            }
+        }));
+        let dir = TempDir::new("backlog-429");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        for i in 0..3 {
+            spool
+                .store(&call_at(OLD + i * 10_000, 1), Some(&[1u8; 64]), "wav")
+                .expect("store");
+        }
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        assert!(wait_for(|| server.seen() == 1), "one backlog probe");
+        // Live goes direct, and a recent spooled call still drains.
+        uplink.submit(call_at(minutes_ago(0), 2));
+        assert!(wait_for(|| uplink.stats().uploaded == 1));
+        assert_eq!(uplink.stats().spooled, 0, "the live call never spooled");
+        spool
+            .store(&call_at(minutes_ago(5), 3), Some(&[1u8; 64]), "wav")
+            .expect("store");
+        assert!(wait_for(|| uplink.stats().uploaded == 2));
+        uplink.shutdown();
+        assert_eq!(spool.entries().len(), 3, "the backlog waits in the spool");
+        let backlog = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| has_field(r, "priority", "backlog"))
+            .count();
+        assert_eq!(backlog, 1, "and is not retried inside Retry-After");
+    }
+
+    #[test]
+    fn a_live_429_pauses_the_backlog_too() {
+        let server = CountingServer::start_with(Box::new(|_, _| (429, "queue full".into())));
+        let dir = TempDir::new("live-429");
+        let metrics = Metrics::new();
+        let uplink = uplink_for(&server, &dir, &metrics);
+        uplink.submit(call_at(OLD, 1));
+        assert!(wait_for(|| uplink.stats().spooled == 1));
+        std::thread::sleep(Duration::from_millis(400));
+        uplink.shutdown();
+        assert_eq!(server.seen(), 1, "no drain into a full live queue");
+    }
+
+    /// A worker over `dir` whose free-space reading is `free`, which is the
+    /// way in for a panic: the worker takes one at every sweep.
+    fn worker_thread(
+        server: &CountingServer,
+        dir: &TempDir,
+        metrics: &Metrics,
+        free: crate::FreeSpaceFn,
+    ) -> (
+        trunkd_core::chan::BoundedSender<FinishedCall>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let cfg = UplinkConfig {
+            url: server.url.clone(),
+            drain_interval: Duration::from_millis(100),
+            audio_format: AudioFormat::Wav,
+            ..UplinkConfig::default()
+        };
+        let spool = Spool::open(dir.0.clone(), 1 << 30)
+            .expect("open")
+            .with_free_space_source(free);
+        let m = UplinkMetrics::new(metrics);
+        let overflow = Overflow {
+            spool: spool.clone(),
+            format: cfg.audio_format,
+            metrics: m.clone(),
+        };
+        let worker = Worker::new(cfg, spool, m);
+        let (tx, rx) = trunkd_core::chan::bounded(8);
+        let thread = std::thread::spawn(move || worker.run_restarting(rx, &overflow));
+        (tx, thread)
+    }
+
+    #[test]
+    fn a_panic_on_the_uplink_thread_does_not_stop_uploads() {
+        static READS: AtomicU64 = AtomicU64::new(0);
+        fn panics_once(_: &Path) -> std::io::Result<u64> {
+            assert!(READS.fetch_add(1, Ordering::Relaxed) > 0, "first sweep");
+            Ok(u64::MAX)
+        }
+        let server = CountingServer::start();
+        let dir = TempDir::new("panic-once");
+        let metrics = Metrics::new();
+        let (tx, thread) = worker_thread(&server, &dir, &metrics, panics_once);
+        tx.send(call_at(OLD, 1));
+        assert!(wait_for(|| metrics.counter("uplink.uploaded").get() == 1));
+        assert_eq!(metrics.counter("uplink.worker_panics").get(), 1);
+        drop(tx);
+        thread.join().expect("ends cleanly");
+    }
+
+    #[test]
+    fn an_uplink_thread_that_keeps_panicking_spools_its_queue_and_ends() {
+        fn always_panics(_: &Path) -> std::io::Result<u64> {
+            panic!("every sweep")
+        }
+        let server = CountingServer::start();
+        let dir = TempDir::new("panic-always");
+        let metrics = Metrics::new();
+        let (tx, thread) = worker_thread(&server, &dir, &metrics, always_panics);
+        tx.send(call_at(OLD, 1));
+        tx.send(call_at(OLD + 10_000, 1));
+        thread.join().expect("the thread ends, it does not unwind");
+        assert_eq!(
+            tx.send(call_at(OLD + 20_000, 1)),
+            trunkd_core::chan::SendOutcome::Disconnected,
+            "which is what the recorder acts on"
+        );
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        assert_eq!(spool.entries().len(), 2, "the queued calls are on disk");
+    }
+
+    #[test]
+    fn a_spooled_call_that_panics_the_drain_is_quarantined_and_the_rest_drain() {
+        let server = CountingServer::start();
+        let dir = TempDir::new("panic-drain");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        for (i, tg) in [PANIC_TALKGROUP, 1].into_iter().enumerate() {
+            spool
+                .store(
+                    &call_at(OLD + i as i64 * 10_000, tg),
+                    Some(&[1u8; 64]),
+                    "wav",
+                )
+                .expect("store");
+        }
+        let metrics = Metrics::new();
+        let (tx, thread) = worker_thread(&server, &dir, &metrics, |_| Ok(u64::MAX));
+        assert!(wait_for(|| spool.entries().is_empty()));
+        drop(tx);
+        thread.join().expect("ends cleanly");
+        assert_eq!(metrics.counter("uplink.uploaded").get(), 1);
+        assert_eq!(metrics.counter("uplink.worker_panics").get(), 1);
+        let q = spool.quarantined();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].audio.is_some());
+    }
+
+    #[test]
+    fn a_live_call_that_panics_the_worker_survives_without_a_loop() {
+        let server = CountingServer::start();
+        let dir = TempDir::new("panic-live");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        let metrics = Metrics::new();
+        let (tx, thread) = worker_thread(&server, &dir, &metrics, |_| Ok(u64::MAX));
+        tx.send(call_at(OLD, PANIC_TALKGROUP));
+        tx.send(call_at(OLD + 10_000, 1));
+        // Spooled by the first panic; the drain's one retry panics again,
+        // which is where it stops.
+        assert!(wait_for(|| spool.quarantined().len() == 1));
+        assert!(wait_for(|| metrics.counter("uplink.uploaded").get() == 1));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!thread.is_finished());
+        drop(tx);
+        thread.join().expect("ends cleanly");
+        assert_eq!(metrics.counter("uplink.worker_panics").get(), 2);
+        let audio = spool.quarantined()[0].audio.clone().expect("its audio");
+        assert_eq!(std::fs::read(audio).unwrap().len(), 44 + 2 * 8000);
+        assert!(spool.entries().is_empty());
+    }
+
+    #[test]
+    fn a_panic_after_a_live_call_is_on_disk_does_not_store_it_twice() {
+        // The sweep that follows the store is what panics here.
+        static READS: AtomicU64 = AtomicU64::new(0);
+        fn second_read_panics(_: &Path) -> std::io::Result<u64> {
+            assert!(READS.fetch_add(1, Ordering::Relaxed) != 1, "second sweep");
+            Ok(u64::MAX)
+        }
+        let server =
+            CountingServer::start_with(Box::new(|_, _| (400, "incomplete call data: x".into())));
+        let dir = TempDir::new("panic-after");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        let metrics = Metrics::new();
+        let (tx, thread) = worker_thread(&server, &dir, &metrics, second_read_panics);
+        tx.send(call_at(OLD, 1));
+        assert!(wait_for(
+            || metrics.counter("uplink.worker_panics").get() == 1
+        ));
+        drop(tx);
+        thread.join().expect("ends cleanly");
+        assert_eq!(spool.quarantined().len(), 1);
+        assert!(
+            spool.entries().is_empty(),
+            "already kept, so not spooled again"
+        );
+        assert_eq!(server.seen(), 1);
+    }
+
+    /// A worker to drain by hand over three old calls, with a spool cap of
+    /// `cap_per_spooled` times what they occupy, and a queue to pass it.
+    fn old_calls_worker(
+        server: &CountingServer,
+        dir: &TempDir,
+        cap_per_spooled: f64,
+    ) -> (Worker, BoundedReceiver<FinishedCall>) {
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        for i in 0..3 {
+            spool
+                .store(&call_at(OLD + i * 10_000, 1), Some(&[1u8; 64]), "wav")
+                .expect("store");
+        }
+        let cfg = UplinkConfig {
+            url: server.url.clone(),
+            spool_cap_bytes: (spool.total_bytes() as f64 * cap_per_spooled) as u64,
+            audio_format: AudioFormat::Wav,
+            ..UplinkConfig::default()
+        };
+        let worker = Worker::new(cfg, spool, UplinkMetrics::new(&Metrics::new()));
+        (worker, trunkd_core::chan::bounded(1).1)
+    }
+
+    fn refuse_backlog() -> Responder {
+        Box::new(|_, req| {
+            if has_field(req, "priority", "backlog") {
+                (429, "queue full".into())
+            } else {
+                (200, "Call imported successfully.".into())
+            }
+        })
+    }
+
+    fn priorities(log: &std::sync::Mutex<Vec<String>>) -> Vec<&'static str> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                if has_field(r, "priority", "backlog") {
+                    "backlog"
+                } else {
+                    "live"
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_backlog_drains_again_once_its_pause_expires() {
+        let (server, log) = recording_server(Box::new(|n, _| {
+            if n == 0 {
+                (429, "queue full".into())
+            } else {
+                (200, "Call imported successfully.".into())
+            }
+        }));
+        let dir = TempDir::new("backlog-resumes");
+        let (mut worker, rx) = old_calls_worker(&server, &dir, 100.0);
+        worker.drain(&rx);
+        assert!(in_future(worker.backlog_throttle_until));
+        worker.drain(&rx);
+        assert_eq!(server.seen(), 1, "paused");
+        // Retry-After is at least 5 s; shorten what is left of it.
+        worker.backlog_throttle_until = Some(Instant::now() + Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(80));
+        worker.drain(&rx);
+        assert!(worker.spool.entries().is_empty());
+        assert_eq!(priorities(&log), ["backlog"; 4]);
+    }
+
+    #[test]
+    fn a_refused_backlog_goes_up_live_when_the_spool_is_half_full() {
+        let (server, log) = recording_server(refuse_backlog());
+        let dir = TempDir::new("backlog-half-full");
+        let (mut worker, rx) = old_calls_worker(&server, &dir, 1.5);
+        worker.drain(&rx);
+        assert_eq!(priorities(&log), ["backlog", "live", "live"]);
+        // Under a quarter of the cap again, the last one can wait its turn.
+        worker.drain(&rx);
+        assert_eq!(server.seen(), 3);
+        assert_eq!(worker.spool.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_backlog_refused_for_hours_goes_up_live() {
+        let (server, log) = recording_server(refuse_backlog());
+        let dir = TempDir::new("backlog-hours");
+        let (mut worker, rx) = old_calls_worker(&server, &dir, 100.0);
+        worker.backlog_refusal_limit = Duration::from_millis(50);
+        worker.drain(&rx);
+        worker.drain(&rx);
+        assert_eq!(priorities(&log), ["backlog"], "not yet");
+        std::thread::sleep(Duration::from_millis(80));
+        worker.drain(&rx);
+        assert!(worker.spool.entries().is_empty());
+        assert_eq!(priorities(&log), ["backlog", "live", "live", "live"]);
+        // With the backlog gone, the next old call starts over as backlog.
+        worker.drain(&rx);
+        assert!(!worker.backlog_as_live && worker.backlog_refused_since.is_none());
+    }
+
+    #[test]
+    fn a_full_spool_stays_backlog_while_keyup_takes_it() {
+        let (server, log) = recording_server(accept_all());
+        let dir = TempDir::new("backlog-taken");
+        let (mut worker, rx) = old_calls_worker(&server, &dir, 1.5);
+        worker.drain(&rx);
+        assert!(worker.spool.entries().is_empty());
+        assert_eq!(priorities(&log), ["backlog"; 3]);
     }
 }

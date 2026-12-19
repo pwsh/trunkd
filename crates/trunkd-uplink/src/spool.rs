@@ -10,11 +10,12 @@
 //! ```
 //!
 //! The date directory is the call's **start** date in UTC. Both files are
-//! written to a `.tmp` sibling and renamed into place, so a crash mid-write
-//! never leaves a half call behind — the spool is the only state in the process
-//! that matters, and it is crash-safe by construction (ARCHITECTURE §6). The
-//! audio is written first and the sidecar last, so a file-ingest watcher that
-//! sees the JSON always finds complete audio beside it.
+//! written to a `.tmp` sibling, synced, and renamed into place (and the
+//! directory synced after), so a crash or power loss mid-write never leaves a
+//! half call behind — the spool is the only state in the process that matters,
+//! and it is crash-safe by construction (ARCHITECTURE §6). The audio is
+//! written first and the sidecar last, so a file-ingest watcher that sees the
+//! JSON always finds complete audio beside it.
 //!
 //! An encrypted call spools its sidecar alone: Keyup ingests a metadata-only
 //! call from the JSON.
@@ -34,18 +35,21 @@
 //! <spool_dir>/quarantine/YYYY/MM/DD/<stem>.{mp3,json}
 //! ```
 //!
-//! A spooled call that keeps being refused while Keyup accepts everything
-//! around it is moved here by [`Spool::quarantine`] rather than deleted, so it
-//! stops holding up the drain without being lost. Nothing retries it: an
+//! A call Keyup refuses for good, a spooled call that keeps failing while
+//! Keyup accepts everything around it, and one whose files are damaged (an
+//! unparseable sidecar, empty audio) are moved here rather than deleted, so
+//! they stop holding up the drain without being lost. Nothing retries it: an
 //! operator looks at it, and either moves it back under the spool root or
 //! deletes it. It still counts against the cap and the floor — it is evicted
 //! *first*, being the least likely to ever be delivered — so a quarantine that
 //! grows cannot fill the disk either.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -53,12 +57,20 @@ use trunkd_call::{
     sidecar_json, BroadcastifyOutcome, CallKind, FinishedCall, FrequencySegment, SourceQuality,
     SourceSegment,
 };
+use trunkd_core::{Metric, Metrics};
 
 use crate::disk::{self, FreeSpaceFn, Sweep};
 
 /// The quarantine directory's name under the spool root. Not all digits, so
 /// [`is_owned_dir`] keeps every walk of the spool proper out of it.
 pub const QUARANTINE_DIR: &str = "quarantine";
+
+/// How old a stray file must be before [`Spool::quarantine_strays`] moves it.
+///
+/// A store writes `.tmp` files, and for a moment has the audio in place without
+/// its sidecar. That takes milliseconds, seconds on a bad disk; an hour also
+/// leaves room for an operator copying files back by hand.
+pub const STRAY_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// One spooled call: its sidecar, the audio beside it (absent when encrypted),
 /// and what the pair costs on disk.
@@ -74,6 +86,20 @@ pub struct SpoolEntry {
     pub written_at: SystemTime,
 }
 
+impl SpoolEntry {
+    /// When the call started, from the file name ([`Spool::store`] ends it with
+    /// the unix milliseconds), so a drain can sort and skip without reading.
+    pub fn started_at_ms(&self) -> Option<i64> {
+        self.json
+            .file_stem()?
+            .to_str()?
+            .rsplit('_')
+            .next()?
+            .parse()
+            .ok()
+    }
+}
+
 /// A directory of spooled calls with a size cap and a free-space floor.
 ///
 /// The two limits are independent and both evict oldest-first: the cap bounds
@@ -86,6 +112,12 @@ pub struct Spool {
     cap_bytes: u64,
     min_free_bytes: u64,
     free_space: FreeSpaceFn,
+    /// Bytes on disk as of the last [`Spool::enforce_limits`] walk, plus and
+    /// minus what was stored and removed since. Shared by every clone.
+    usage: Arc<AtomicU64>,
+    /// Files renamed into place without a successful sync.
+    sync_failures: Metric,
+    sync_file: fn(&fs::File) -> io::Result<()>,
 }
 
 impl Spool {
@@ -103,6 +135,9 @@ impl Spool {
             cap_bytes,
             min_free_bytes: 0,
             free_space: disk::available_space,
+            usage: Arc::default(),
+            sync_failures: Metrics::new().counter("sync_failures"),
+            sync_file: fs::File::sync_all,
         })
     }
 
@@ -110,6 +145,12 @@ impl Spool {
     /// the floor.
     pub fn with_min_free_bytes(mut self, bytes: u64) -> Self {
         self.min_free_bytes = bytes;
+        self
+    }
+
+    /// Count failed file syncs in `metric` (a private one until then).
+    pub fn with_sync_failures(mut self, metric: Metric) -> Self {
+        self.sync_failures = metric;
         self
     }
 
@@ -128,21 +169,86 @@ impl Spool {
     /// Write one call: `<YYYY>/<MM>/<DD>/<stem>.<ext>` plus `<stem>.json`.
     ///
     /// Returns the bytes written. Pass `audio: None` for a metadata-only call.
+    /// Blocks on the disk (both files are synced): never call it from a DSP
+    /// thread.
     pub fn store(&self, call: &FinishedCall, audio: Option<&[u8]>, ext: &str) -> io::Result<u64> {
-        let dir = self.dir.join(date_path(call.started_at_ms));
-        fs::create_dir_all(&dir)?;
+        self.store_under(&self.dir, call, audio, ext)
+    }
+
+    /// [`Spool::store`] straight into quarantine, for a call Keyup refused
+    /// before it was ever spooled.
+    pub fn store_quarantined(
+        &self,
+        call: &FinishedCall,
+        audio: Option<&[u8]>,
+        ext: &str,
+    ) -> io::Result<u64> {
+        self.store_under(&self.dir.join(QUARANTINE_DIR), call, audio, ext)
+    }
+
+    /// Whether `call` is already on disk, spooled or quarantined.
+    pub fn holds(&self, call: &FinishedCall) -> bool {
+        let sidecar = date_path(call.started_at_ms).join(format!("{}.json", call.audio_stem()));
+        self.dir.join(&sidecar).exists() || self.dir.join(QUARANTINE_DIR).join(sidecar).exists()
+    }
+
+    fn store_under(
+        &self,
+        base: &Path,
+        call: &FinishedCall,
+        audio: Option<&[u8]>,
+        ext: &str,
+    ) -> io::Result<u64> {
+        let dir = base.join(date_path(call.started_at_ms));
         let stem = call.audio_stem();
 
         let mut written = 0u64;
         if let Some(bytes) = audio.filter(|b| !b.is_empty()) {
             let path = dir.join(format!("{stem}.{ext}"));
-            write_atomic(&path, bytes)?;
+            self.write_atomic(&path, bytes)?;
             written += bytes.len() as u64;
         }
         let sidecar = sidecar_json(call);
-        write_atomic(&dir.join(format!("{stem}.json")), sidecar.as_bytes())?;
+        self.write_atomic(&dir.join(format!("{stem}.json")), sidecar.as_bytes())?;
         written += sidecar.len() as u64;
+        self.usage.fetch_add(written, Ordering::Relaxed);
         Ok(written)
+    }
+
+    /// Write `bytes` to `path` via a temporary sibling and a rename.
+    ///
+    /// The data is synced before the rename and the directory after it. Without
+    /// the first, a power loss can leave the final name on a zero-length file;
+    /// without the second, no file at all.
+    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let tmp = path.with_extension(format!(
+            "{}.tmp",
+            path.extension().and_then(|e| e.to_str()).unwrap_or("part")
+        ));
+        let written = create_file_in_new_dir(&tmp).and_then(|mut f| {
+            f.write_all(bytes)?;
+            // The bytes are written; only their durability is in doubt. A file
+            // that might not survive a power cut beats no file.
+            if let Err(e) = (self.sync_file)(&f) {
+                self.sync_failures.inc();
+                tracing::warn!(path = %path.display(), error = %e, "could not sync a spooled file; keeping it unsynced");
+            }
+            trace_step("sync", &tmp);
+            Ok(())
+        });
+        match written.and_then(|()| fs::rename(&tmp, path)) {
+            Ok(()) => {
+                trace_step("rename", path);
+                if let Some(dir) = path.parent() {
+                    sync_dir(dir);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 
     /// Every spooled call, oldest first.
@@ -189,6 +295,37 @@ impl Spool {
         Ok(dest)
     }
 
+    /// Move files that belong to no call into quarantine, and return how many.
+    ///
+    /// A crash leaves them: audio whose sidecar was never written (or was
+    /// already deleted), and `.tmp` files. The drain cannot see either, and
+    /// nothing else would ever count or evict them. Only files older than
+    /// [`STRAY_AGE`] are touched, so a store in progress is safe.
+    pub fn quarantine_strays(&self) -> u64 {
+        let mut strays = Vec::new();
+        collect_strays(&self.dir, &mut strays);
+        let mut moved = 0;
+        for stray in strays {
+            let path = &stray.json;
+            let old = stray.written_at.elapsed().is_ok_and(|age| age >= STRAY_AGE);
+            // Looked at again: its sidecar may have arrived since the walk.
+            if !old || !is_stray(path) {
+                continue;
+            }
+            match self.quarantine(&stray) {
+                Ok(dest) => {
+                    moved += 1;
+                    tracing::warn!(file = %path.display(), to = %dest.display(), "quarantined a file left behind by an interrupted write");
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::error!(file = %path.display(), error = %e, "could not quarantine a stray spool file");
+                }
+            }
+        }
+        moved
+    }
+
     /// Total bytes currently spooled.
     pub fn total_bytes(&self) -> u64 {
         self.entries().iter().map(|e| e.bytes).sum()
@@ -196,11 +333,26 @@ impl Spool {
 
     /// Delete one entry (both files). Missing files are not an error — a drain
     /// that raced an eviction is normal.
+    ///
+    /// The sidecar goes first. Killed in between, that leaves audio alone,
+    /// which [`Spool::quarantine_strays`] collects; the other way round leaves
+    /// a sidecar the drain would post as a call without its audio.
     pub fn remove(&self, entry: &SpoolEntry) {
+        match fs::remove_file(&entry.json) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                tracing::error!(path = %entry.json.display(), error = %e, "could not delete a spooled call");
+                return;
+            }
+            _ => {}
+        }
         if let Some(audio) = &entry.audio {
             let _ = fs::remove_file(audio);
         }
-        let _ = fs::remove_file(&entry.json);
+        let _ = self
+            .usage
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                Some(u.saturating_sub(entry.bytes))
+            });
     }
 
     /// Drop oldest entries until the spool fits under its cap *and* the volume
@@ -210,12 +362,14 @@ impl Spool {
     /// disk filled by something other than trunkd would otherwise only be
     /// noticed the next time a call happened to be spooled.
     ///
-    /// Quarantined calls count towards both limits and go first: they are the
-    /// ones least likely ever to be delivered.
+    /// What is quarantined counts towards both limits and goes first (stray
+    /// files, then calls): it is the least likely ever to be delivered.
     pub fn enforce_limits(&self) -> Sweep {
-        let mut entries = self.quarantined();
+        let mut entries = Vec::new();
+        collect_strays(&self.dir.join(QUARANTINE_DIR), &mut entries);
+        entries.extend(self.quarantined());
         entries.extend(self.entries());
-        disk::enforce(
+        let sweep = disk::enforce(
             &entries,
             |e| e.bytes,
             |e| self.remove(e),
@@ -223,7 +377,37 @@ impl Spool {
             self.cap_bytes,
             self.min_free_bytes,
             self.free_space,
-        )
+        );
+        self.usage.store(sweep.bytes, Ordering::Relaxed);
+        sweep
+    }
+
+    /// [`Spool::enforce_limits`] for right after a store: answers from the
+    /// running byte total, and walks the spool only when there is something
+    /// to evict.
+    ///
+    /// A limit may be overrun by 1/64 before this acts; the walk that follows
+    /// trims back to the limit itself, as the timer's does. Without that slack
+    /// a spool sitting at its cap would be walked for every single call.
+    ///
+    /// Needs one [`Spool::enforce_limits`] first, to learn what is on disk.
+    pub fn enforce_after_store(&self) -> Sweep {
+        let bytes = self.usage.load(Ordering::Relaxed);
+        let free_bytes = disk::measure(&self.dir, self.free_space);
+        let floor_unreachable =
+            free_bytes.is_some_and(|f| f.saturating_add(bytes) < self.min_free_bytes);
+        let over_cap = bytes > self.cap_bytes.saturating_add(self.cap_bytes / 64);
+        let under_floor =
+            free_bytes.is_some_and(|f| f < self.min_free_bytes - self.min_free_bytes / 64);
+        if over_cap || (under_floor && !floor_unreachable) {
+            return self.enforce_limits();
+        }
+        Sweep {
+            bytes,
+            free_bytes,
+            floor_unreachable,
+            ..Sweep::default()
+        }
     }
 
     /// Remove date directories left empty by draining or eviction.
@@ -249,21 +433,56 @@ fn date_path(unix_ms: i64) -> PathBuf {
     ))
 }
 
-/// Write `bytes` to `path` via a temporary sibling and a rename.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("part")
-    ));
-    fs::write(&tmp, bytes)?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
+/// Create `path`, making its directory first, and sync the parents of any
+/// directory that made, so a new day's directory survives a power loss along
+/// with the call in it.
+///
+/// [`Spool::prune_empty_dirs`] runs on the uplink thread, and a call thread
+/// that finds the queue full stores on its own: a new directory can be pruned
+/// before its first file is in it. It is made again then. Once the file exists
+/// the directory is not empty and stays, so the syncs, which can take
+/// milliseconds each, wait until after that.
+fn create_file_in_new_dir(path: &Path) -> io::Result<fs::File> {
+    const TRIES: u32 = 1_000;
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+    let mut tries = 0;
+    let file = loop {
+        tries += 1;
+        match fs::create_dir_all(dir).and_then(|()| fs::File::create(path)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < TRIES => {
+                std::thread::yield_now();
+            }
+            done => break done?,
         }
+    };
+    // After a retry, what was there at first may be new too.
+    let made = if tries > 1 { 3 } else { missing.len() };
+    for parent in dir.ancestors().skip(1).take(made) {
+        sync_dir(parent);
     }
+    Ok(file)
 }
+
+/// Sync a directory's entries. Best effort: some filesystems refuse it, and
+/// the call is written either way. Windows has no equivalent (a directory
+/// cannot be opened as a file there).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::debug!(dir = %dir.display(), error = %e, "could not sync a spool directory");
+    }
+    trace_step("sync", dir);
+}
+
+/// What the durable write did, in order, for the test that pins it.
+#[cfg(test)]
+fn trace_step(step: &'static str, path: &Path) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    tests::STEPS.with(|s| s.borrow_mut().push(format!("{step} {name}")));
+}
+#[cfg(not(test))]
+fn trace_step(_step: &'static str, _path: &Path) {}
 
 /// Whether a directory under the spool root belongs to this spool's
 /// `YYYY/MM/DD` layout — an all-digit name.
@@ -325,9 +544,48 @@ fn collect(dir: &Path, out: &mut Vec<SpoolEntry>) {
     }
 }
 
+/// What [`Spool::store`] may write a call's audio as.
+const AUDIO_EXTENSIONS: [&str; 3] = ["mp3", "wav", "m4a"];
+
+/// Whether `path` is a spool file that belongs to no call: a temporary file,
+/// or audio with no sidecar beside it.
+fn is_stray(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("tmp") => true,
+        Some(ext) => AUDIO_EXTENSIONS.contains(&ext) && !path.with_extension("json").exists(),
+        None => false,
+    }
+}
+
+/// The stray files under `dir`'s `YYYY/MM/DD` tree, each as an entry of its
+/// own whose only file (`json`) is the stray itself.
+fn collect_strays(dir: &Path, out: &mut Vec<SpoolEntry>) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if is_owned_dir(&entry) {
+                collect_strays(&path, out);
+            }
+        } else if is_stray(&path) {
+            out.push(SpoolEntry {
+                json: path,
+                audio: None,
+                bytes: meta.len(),
+                written_at: meta.modified().unwrap_or_else(|_| SystemTime::now()),
+            });
+        }
+    }
+}
+
 /// The audio file beside a sidecar, whichever format it was spooled in.
 fn find_audio(json: &Path) -> (Option<PathBuf>, u64) {
-    for ext in ["mp3", "wav", "m4a"] {
+    for ext in AUDIO_EXTENSIONS {
         let candidate = json.with_extension(ext);
         if let Ok(meta) = fs::metadata(&candidate) {
             if meta.is_file() {
@@ -534,6 +792,10 @@ mod tests {
     use super::*;
     use trunkd_call::CallBuilder;
 
+    thread_local! {
+        pub(super) static STEPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -700,6 +962,81 @@ mod tests {
             .filter(|n| n.contains("tmp"))
             .collect();
         assert!(leftovers.is_empty(), "left {leftovers:?}");
+    }
+
+    #[test]
+    fn a_stored_call_is_synced_before_and_after_each_rename() {
+        let dir = TempDir::new("sync");
+        let spool = Spool::open(&dir.0, 1 << 20).expect("open");
+        let root = dir.0.file_name().unwrap().to_string_lossy().into_owned();
+        STEPS.with(|s| s.borrow_mut().clear());
+        spool
+            .store(&call(1_788_012_000_123), Some(b"MP3BYTES"), "mp3")
+            .expect("store");
+        let steps = STEPS.with(|s| s.borrow().clone());
+        let stem = "Example-Network_52101_1788012000123";
+        assert_eq!(
+            steps,
+            [
+                // The new day's directories.
+                "sync 08".to_owned(),
+                "sync 2026".to_owned(),
+                format!("sync {root}"),
+                // The audio, then the sidecar that makes it a call.
+                format!("sync {stem}.mp3.tmp"),
+                format!("rename {stem}.mp3"),
+                "sync 29".to_owned(),
+                format!("sync {stem}.json.tmp"),
+                format!("rename {stem}.json"),
+                "sync 29".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_store_survives_the_worker_pruning_its_directory() {
+        // The call thread stores straight to disk when the upload queue is
+        // full, while the uplink worker prunes empty date directories.
+        let dir = TempDir::new("store-vs-prune");
+        let spool = Spool::open(dir.0.clone(), 1 << 30).expect("open");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let failed = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    spool.prune_empty_dirs();
+                }
+            });
+            let mut failed = 0;
+            for _ in 0..100 {
+                // Metadata only, and deleted again: every store starts from a
+                // directory the pruner is about to remove.
+                failed += u32::from(spool.store(&call(0), None, "mp3").is_err());
+                for entry in spool.entries() {
+                    spool.remove(&entry);
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            failed
+        });
+        assert_eq!(failed, 0, "stores that lost their call");
+    }
+
+    #[test]
+    fn a_failed_sync_is_counted_and_the_call_is_kept() {
+        let dir = TempDir::new("sync-fails");
+        let failures = Metrics::new().counter("t");
+        let mut spool = Spool::open(&dir.0, 1 << 20)
+            .expect("open")
+            .with_sync_failures(failures.clone());
+        spool.sync_file = |_| Err(io::Error::other("no sync here"));
+        spool
+            .store(&call(1_788_012_000_123), Some(b"MP3BYTES"), "mp3")
+            .expect("the call is written all the same");
+        let entries = spool.entries();
+        assert_eq!(entries.len(), 1);
+        let audio = entries[0].audio.as_ref().expect("audio");
+        assert_eq!(fs::read(audio).unwrap(), b"MP3BYTES");
+        assert_eq!(failures.get(), 2, "audio and sidecar");
     }
 
     #[test]
@@ -875,6 +1212,7 @@ mod tests {
         let entries = spool.entries();
         assert_eq!(entries.len(), 2);
         assert!(entries[0].json.to_string_lossy().contains("1788012000123"));
+        assert_eq!(entries[0].started_at_ms(), Some(1_788_012_000_123));
         spool.remove(&entries[0]);
         assert!(!entries[0].json.exists());
         assert!(!entries[0].audio.as_ref().unwrap().exists());
@@ -882,6 +1220,97 @@ mod tests {
         spool.prune_empty_dirs();
         assert!(!dir.0.join("2026/08/29").exists());
         assert!(dir.0.exists());
+    }
+
+    #[test]
+    fn a_sidecar_that_cannot_be_deleted_keeps_its_audio() {
+        // The order a kill in between relies on: audio alone is a stray the
+        // sweep collects, a sidecar alone would be posted as a broken call.
+        let dir = TempDir::new("remove-order");
+        let spool = Spool::open(&dir.0, 1 << 20).expect("open");
+        spool
+            .store(&call(1_788_012_000_123), Some(b"a"), "mp3")
+            .expect("store");
+        let entry = spool.entries().remove(0);
+        // `remove_file` refuses a directory.
+        fs::remove_file(&entry.json).unwrap();
+        fs::create_dir(&entry.json).unwrap();
+        spool.remove(&entry);
+        assert!(entry.audio.unwrap().is_file());
+    }
+
+    /// Backdate a file's mtime.
+    fn age(path: &Path, by: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(SystemTime::now() - by))
+            .expect("set mtime");
+    }
+
+    #[test]
+    fn old_strays_are_quarantined_and_everything_else_is_left() {
+        let dir = TempDir::new("strays");
+        let spool = Spool::open(&dir.0, 1 << 20).expect("open");
+        spool
+            .store(&call(1_788_012_000_123), Some(b"whole"), "mp3")
+            .expect("store");
+        let day = dir.0.join("2026/08/29");
+        let old = STRAY_AGE + Duration::from_secs(60);
+        for name in [
+            "lost_1_1.mp3",
+            "lost_2_2.wav",
+            "cut_3_3.mp3.tmp",
+            "cut_4_4.json.tmp",
+        ] {
+            fs::write(day.join(name), b"stray").unwrap();
+            age(&day.join(name), old);
+        }
+        // Too young: a store may be between its two renames.
+        for name in ["new_5_5.mp3", "new_6_6.json.tmp"] {
+            fs::write(day.join(name), b"young").unwrap();
+        }
+        // A whole call is never a stray, however old; nor is a foreign file.
+        let whole = spool.entries().remove(0);
+        age(&whole.json, old);
+        age(whole.audio.as_ref().unwrap(), old);
+        fs::write(day.join("notes.txt"), b"mine").unwrap();
+        age(&day.join("notes.txt"), old);
+
+        assert_eq!(spool.quarantine_strays(), 4);
+        assert_eq!(spool.quarantine_strays(), 0, "once");
+        let q = dir.0.join(QUARANTINE_DIR).join("2026/08/29");
+        assert_eq!(fs::read_dir(&q).unwrap().count(), 4);
+        assert!(day.join("new_5_5.mp3").is_file() && day.join("new_6_6.json.tmp").is_file());
+        assert!(day.join("notes.txt").is_file());
+        assert_eq!(spool.entries().len(), 1);
+        assert!(spool.entries()[0].audio.is_some());
+
+        // Strays in quarantine count towards the cap and go before any call.
+        let bytes = spool.total_bytes();
+        assert_eq!(spool.enforce_limits().bytes, bytes + 4 * 5);
+        let capped = Spool::open(&dir.0, bytes).expect("reopen");
+        assert_eq!(capped.enforce_limits().cap_evicted, 4);
+        assert_eq!(fs::read_dir(&q).unwrap().count(), 0);
+        assert_eq!(capped.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_stray_rejoins_the_sidecar_already_in_quarantine() {
+        // A kill between `quarantine`'s two renames.
+        let dir = TempDir::new("stray-rejoins");
+        let spool = Spool::open(&dir.0, 1 << 20).expect("open");
+        spool
+            .store(&call(1_788_012_000_123), Some(b"audio"), "mp3")
+            .expect("store");
+        let mut entry = spool.entries().remove(0);
+        let audio = entry.audio.take().expect("audio");
+        spool.quarantine(&entry).expect("the sidecar only");
+        age(&audio, STRAY_AGE * 2);
+        assert_eq!(spool.quarantine_strays(), 1);
+        let q = spool.quarantined();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].audio.is_some());
     }
 
     /// Free-space sources for the floor tests. A `fn` pointer cannot close over
@@ -935,16 +1364,70 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_stops_at_an_empty_spool_rather_than_spinning() {
-        let dir = TempDir::new("floor-empty");
-        // A floor nothing we could delete would ever satisfy.
+    fn a_floor_the_whole_spool_could_not_reach_evicts_nothing() {
+        let dir = TempDir::new("floor-unreachable");
+        // 4096 bytes free plus ~16 KiB of calls never makes a 1 MB floor:
+        // something else filled the volume, and the calls are not the cure.
         let spool = spool_with_four_calls(&dir.0, u64::MAX)
-            .with_min_free_bytes(u64::MAX)
+            .with_min_free_bytes(1_000_000)
             .with_free_space_source(nearly_full);
         let sweep = spool.enforce_limits();
-        assert_eq!(sweep.floor_evicted, 4);
-        assert_eq!(sweep.bytes, 0);
-        assert!(spool.entries().is_empty());
+        assert_eq!(sweep.floor_evicted, 0);
+        assert!(sweep.floor_unreachable);
+        assert_eq!(spool.entries().len(), 4);
+
+        // Nor does storing one more, which is how an outage used to lose
+        // every call the moment it was written.
+        spool
+            .store(&call(1_788_500_000_123), Some(&[0u8; 4096]), "mp3")
+            .expect("store");
+        let sweep = spool.enforce_after_store();
+        assert!(sweep.floor_unreachable);
+        assert_eq!(sweep.evicted(), 0);
+        assert_eq!(spool.entries().len(), 5);
+    }
+
+    #[test]
+    fn a_store_within_the_limits_does_not_walk_the_spool() {
+        let dir = TempDir::new("no-walk");
+        let spool = spool_with_four_calls(&dir.0, 1 << 20);
+        let known = spool.enforce_limits().bytes;
+        // A call this handle never heard about: only a walk can find it.
+        let other = Spool::open(&dir.0, 1 << 20).expect("open");
+        let foreign = other
+            .store(&call(1_788_500_000_123), Some(&[0u8; 4096]), "mp3")
+            .expect("store");
+        let own = spool
+            .store(&call(1_788_600_000_123), Some(&[0u8; 4096]), "mp3")
+            .expect("store");
+        assert_eq!(spool.enforce_after_store().bytes, known + own, "no walk");
+        assert_eq!(spool.enforce_limits().bytes, known + own + foreign);
+        // A removal is tracked too.
+        let first = spool.entries().remove(0);
+        spool.remove(&first);
+        assert_eq!(
+            spool.enforce_after_store().bytes,
+            known + own + foreign - first.bytes
+        );
+    }
+
+    #[test]
+    fn a_store_over_the_cap_still_evicts_at_once() {
+        let dir = TempDir::new("walk-over-cap");
+        let spool = spool_with_four_calls(&dir.0, 10_000);
+        let sweep = spool.enforce_after_store();
+        assert_eq!(sweep.cap_evicted, 2);
+        assert!(sweep.bytes <= 10_000);
+        assert_eq!(spool.entries().len(), 2);
+    }
+
+    #[test]
+    fn a_store_under_a_reachable_floor_still_evicts_at_once() {
+        let dir = TempDir::new("walk-under-floor");
+        let spool = spool_with_four_calls(&dir.0, u64::MAX)
+            .with_min_free_bytes(5_000)
+            .with_free_space_source(nearly_full);
+        assert_eq!(spool.enforce_after_store().floor_evicted, 1);
     }
 
     #[test]

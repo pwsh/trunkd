@@ -106,6 +106,13 @@ INFO status site=Example County/Site 1 control="851.2000 MHz" nac=0x123 tsbk_per
 * `spool_mib` / `disk_free_mib` — what trunkd is holding, and what the volume has left (`0` means
   free space could not be measured).
 
+If `thread panicked; restarting it` appears, the call thread or the uplink worker hit a bug and
+recovered; please report it. A panic on the call thread can cost the call it was assembling. The uplink
+worker spools the call it was sending, and quarantines it if that panics the retry too. If the thread keeps panicking, trunkd
+exits with status 1 rather than run without recording, and the packaged systemd unit or Windows
+service starts it again. The `calls.thread_panics`, `uplink.worker_panics` and
+`calls.queue_disconnected` counters should stay at 0.
+
 Per-call lines land at info (`call ended … talkgroup=… duration_s=… encrypted=…`); fragments
 dropped as noise and the encrypted/clear decision are at debug (`log_level = "debug"`).
 
@@ -125,7 +132,9 @@ a spool directory is a valid archive on its own. In normal operation the spool i
 an unreachable server and is drained oldest-first every 30 s; in `spool_only` mode it is the
 destination. Either way it is capped at `spool_cap_bytes` with oldest-first eviction. An encrypted
 call spools as a sidecar with no audio file, exactly as it would upload. Keep the spool on one
-volume: it relies on same-volume renames being atomic.
+volume: it relies on same-volume renames being atomic. Each file is synced to disk before its rename
+and the directory after it, so a call that was spooled survives a power cut. If a sync fails the call is kept anyway, with a
+warning, and `uplink.spool_sync_failures` counts it (`spool.sync_failures` with no server configured).
 
 **Cap and floor are two different limits.** `spool_cap_bytes` (default 1 GiB) bounds what *trunkd*
 keeps: a promise that this recorder will never occupy more than that, no matter how long the server
@@ -134,11 +143,22 @@ everyone: system logs, a second recorder, an operator's copy. A disk filled from
 would otherwise hit `ENOSPC` with the spool nowhere near its cap, and a recorder that cannot write
 loses calls it has already decoded. So whenever the filesystem holding `spool_path` reports less
 than the floor available (`statvfs` on Linux, `GetDiskFreeSpaceExW` on Windows), the oldest spooled
-calls are evicted until it is back above it. Cap-driven and floor-driven evictions both count in
-`uplink.spool_evicted`. Both limits are re-checked on the 30 s drain timer as well as after each
-spooled call. Free space is read as what an unprivileged process can actually use; if the reading
+calls are evicted until it is back above it. **If deleting the whole spool would still not reach the
+floor, nothing is evicted**: something else filled the disk, and trunkd keeps the calls and logs an
+error (at startup too, then hourly) with `uplink.spool_floor_unreachable` at 1. Cap-driven and floor-driven evictions both count in
+`uplink.spool_evicted`. Both limits are enforced exactly on the 30 s drain timer. After each spooled
+call they are checked against a running total, and may be overrun by 1/64 until the timer. Free space is read as what an unprivileged process can actually use; if the reading
 fails it is logged once and the floor is skipped for that pass — a bad reading never deletes a call.
 `spool_min_free_bytes = 0` disables the floor. The same floor applies to `spool/events/`.
+
+**Quarantine.** A call is deleted only once the server has it. One the server refuses (`incomplete
+call data: …`, which a wrong clock on either box also causes), one that keeps failing while others go
+through, and one damaged on disk (an unparseable sidecar, an empty audio file) goes to
+`spool/quarantine/YYYY/MM/DD/`, logged with the reason and counted as `quarantined` in the status.
+So do files a crash left behind (audio with no sidecar, `.tmp` files) once they are an hour old.
+Nothing retries any of it. Once the cause is fixed, move the files back to the same dated directory under
+`spool/` and the next drain sends them, or delete them. Quarantined calls count towards the cap and
+the floor and are evicted first.
 
 The status line reports both sides of this as `spool_mib=` and `disk_free_mib=`, and the
 `uplink.spool_bytes` / `uplink.disk_free_bytes` gauges carry the same numbers.

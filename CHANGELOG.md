@@ -7,6 +7,40 @@ change configuration or behaviour; the entry says how.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+- The free-space floor (`spool_min_free_bytes`) no longer empties the spool when that could not
+  reach the floor, as when something else filled the disk. The calls are kept, an error is
+  logged (also at startup, then hourly), and `uplink.spool_floor_unreachable` reads 1.
+- Spooling a call no longer walks the whole spool directory. Between the 30 s sweeps the cap and
+  the floor may be overrun by 1/64.
+- Spooled files are synced to disk before they are renamed into place, and the directory after,
+  so a power cut cannot leave an empty call behind. A failed sync is logged and counted
+  (`uplink.spool_sync_failures`); the call is still kept.
+- A call Keyup refuses (`incomplete call data: …`) is moved to `spool/quarantine/`, live or
+  spooled, instead of being deleted. So is a spooled call with an unparseable sidecar or an
+  empty audio file. A spooled call whose audio cannot be read waits for the next drain instead
+  of being sent without it.
+- Audio without a sidecar and `.tmp` files, left in the spool by a crash, are quarantined after an
+  hour. They used to stay on disk for good, outside the cap. Deleting a call removes its sidecar
+  first, so a crash part-way cannot leave one to be sent without audio.
+- Spooled audio is uploaded under the format it was written in, so changing `audio_format` with
+  calls in the spool no longer mislabels them.
+- A spooled call that started over an hour ago is uploaded as `priority=backlog`, after the
+  recent ones, so a long outage no longer floods Keyup's live queue. Keyup transcribes such
+  calls after live traffic and does not export them. A `429` for a backlog call pauses only the
+  backlog, not live uploads. If Keyup keeps refusing them, old calls go up as live after four
+  hours, or at once when they fill half of `spool_cap_bytes`, rather than be evicted. A call
+  stamped before 2000 or in the future, by a recorder with a wrong clock, always goes up live.
+- A panic on the call thread or the uplink thread no longer leaves a recorder that looks healthy
+  and records nothing. The thread restarts in place; if it keeps panicking, trunkd exits with
+  status 1 and the service manager restarts it. The call being uploaded is kept. New counters: `calls.thread_panics`,
+  `calls.queue_disconnected`, `uplink.worker_panics`.
+
+- A call spooled because the upload queue was full could be lost when the uplink thread removed
+  its still empty date directory at that moment. The directory is made again.
+- serde_json 1.0.156 or later, for RUSTSEC-2026-0659. trunkd does not use the affected kind of map.
+
 ## [0.3.1] - 2026-11-24
 
 - Documentation: AM channels are recorded (the example config, the start-up checks and the

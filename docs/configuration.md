@@ -88,7 +88,7 @@ a startup error rather than a recorder that hunts forever in silence.
 | `spool_only` | `false` | Boot value of the **upload hold**: spool calls, do not upload them. The control plane stays connected. See [operations.md](operations.md#bring-up-record-without-uploading). |
 | `spool_path` | `"spool"` | Offline spool directory. |
 | `spool_cap_bytes` | `1073741824` | 1 GiB; oldest-first eviction. |
-| `spool_min_free_bytes` | `2147483648` | 2 GiB the spool's volume must keep free. `0` disables the floor. |
+| `spool_min_free_bytes` | `2147483648` | 2 GiB the spool's volume must keep free; the oldest spooled calls go first. Nothing is evicted (an error is logged) when the whole spool would not free enough. `0` disables the floor. |
 | `observations_interval_s` | `300` | Seconds between site-observation POSTs. `0` disables them. |
 | `desired_prefetch_timeout_s` | `3` | How long to wait for the server's desired state before building the tuners. `0` disables the prefetch. |
 | `stream` | `true` | Hold a WebSocket push channel open to Keyup so desired-state changes land at once. |

@@ -211,8 +211,8 @@ Cargo workspace, one binary:
   **offline spool**: when Keyup is unreachable, calls are written to `spool/YYYY/MM/DD/` as audio +
   trunk-recorder-style JSON sidecar (which Keyup's file ingest already understands), then drained on reconnect.
   Spool has a size cap and a free-space floor with oldest-first eviction. While Keyup fails, a circuit breaker
-  sends live calls straight to the spool; only Keyup's documented permanent answers delete a call, and an entry
-  that keeps failing is moved to `spool/quarantine/`.
+  sends live calls straight to the spool. A call is deleted only once Keyup has it: one it refuses, one that
+  keeps failing, and one damaged on disk are moved to `spool/quarantine/`.
   The worker also carries **direct-to-Broadcastify delivery**: when Keyup pushes a
   `recorder.broadcastify` block on the desired-state poll (and `[uplink] direct_broadcastify` has
   not vetoed it), each eligible finished call is registered with Broadcastify Calls and PUT there
@@ -308,8 +308,10 @@ An in-process supervision tree, not an afterthought:
 - Escalation: component restart → device restart → process exit with distinct exit code, letting systemd
   (`Restart=on-failure`, `WatchdogSec` via sd-notify) or the Windows service recovery settings restart the process.
   *Status:* a device unit that spends its restart budget logs an error and keeps retrying every 30 s to 10 min
-  (the panel's restart button or a new Keyup version retries at once); nothing exits the process and there
-  is no sd-notify watchdog.
+  (the panel's restart button or a new Keyup version retries at once). The call thread and the uplink worker
+  restart in place after a panic, keeping their queue (`calls.thread_panics`, `uplink.worker_panics`); after five
+  panics in a minute the thread ends, and the process tears down (30 s at most) and exits 1 for the service manager
+  to restart. There is no sd-notify watchdog.
   The process is always safe to kill: no state matters except the spool, which is crash-safe (write temp + rename).
 - Keyup's `recorder_gaps` detection remains the independent outer safety net.
 

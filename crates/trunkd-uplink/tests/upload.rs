@@ -503,7 +503,7 @@ fn duplicate_is_counted_as_a_success_and_not_spooled() {
 }
 
 #[test]
-fn incomplete_call_data_is_a_permanent_failure_and_is_not_spooled() {
+fn incomplete_call_data_is_quarantined_and_not_retried() {
     let mock = Mock::start();
     mock.set_reply(200, "incomplete call data: no audio");
     let spool = TempDir::new("incomplete");
@@ -512,9 +512,12 @@ fn incomplete_call_data_is_a_permanent_failure_and_is_not_spooled() {
 
     uplink.submit(encrypted_call(1_788_012_000_000));
     wait_for("the rejection", || uplink.stats().failed == 1);
+    wait_for("the quarantine", || uplink.stats().quarantined == 1);
     assert_eq!(uplink.stats().spooled, 0);
-    assert!(spooled_files(&spool).is_empty());
-    // And it is not retried.
+    // Nothing in the spool proper, so it is not retried.
+    let on_disk = trunkd_uplink::Spool::open(spool.0.clone(), 1 << 20).expect("open");
+    assert!(on_disk.entries().is_empty());
+    assert_eq!(on_disk.quarantined().len(), 1);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(mock.count(), 1);
     uplink.shutdown();

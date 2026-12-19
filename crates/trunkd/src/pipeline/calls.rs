@@ -74,6 +74,12 @@ const ALGID_CLEAR: u8 = 0x80;
 /// Counter: messages the DSP → call-thread queue evicted to make room.
 pub(crate) const QUEUE_DROPPED: &str = "calls.queue_dropped";
 
+/// Counter: messages for a call thread that has ended.
+pub(crate) const QUEUE_DISCONNECTED: &str = "calls.queue_disconnected";
+
+/// Counter: panics on the call thread, which is restarted after each.
+pub(crate) const THREAD_PANICS: &str = "calls.thread_panics";
+
 /// Counter: open calls closed by the sweep because their end never arrived.
 pub(crate) const ORPHANED: &str = "calls.orphaned";
 
@@ -216,7 +222,45 @@ fn rssi_dbfs(gauge: Option<&trunkd_core::Metric>) -> Option<f64> {
     (raw != 0).then(|| f64::from_bits(raw))
 }
 
-/// Run the call thread until the event channel closes.
+/// Run the call thread until the event channel closes, restarting it if it
+/// panics.
+///
+/// The open calls and the queue outlive a panic, so it costs the message being
+/// handled (at worst, one call). A thread that keeps panicking ends instead;
+/// the recorder notices and exits for the service manager to restart.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run(
+    rx: BoundedReceiver<CallMsg>,
+    shared: Shared,
+    delivery: Box<dyn CallDelivery>,
+    max_call_duration: std::time::Duration,
+    min_voice_frames: u32,
+    orphan_after: Duration,
+    instance_id: Option<String>,
+    link: Option<(std::sync::Arc<crate::pipeline::link::LinkSlot>, Vec<String>)>,
+    monitor: Option<std::sync::Arc<crate::pipeline::monitor::MonitorHub>>,
+) {
+    let mut open = HashMap::new();
+    let mut conv = HashMap::new();
+    let panics = shared.metrics.counter(THREAD_PANICS);
+    trunkd_supervisor::restart_on_panic("trunkd-calls", &panics, || {
+        assemble(
+            &rx,
+            &mut open,
+            &mut conv,
+            shared.clone(),
+            &*delivery,
+            max_call_duration,
+            min_voice_frames,
+            orphan_after,
+            instance_id.clone(),
+            link.clone(),
+            monitor.clone(),
+        )
+    });
+}
+
+/// Assemble calls until the event channel closes.
 ///
 /// Returns when the DSP side has dropped its sender *and* the queue is drained,
 /// which is what makes an orderly shutdown lossless.
@@ -224,15 +268,18 @@ fn rssi_dbfs(gauge: Option<&trunkd_core::Metric>) -> Option<f64> {
 /// `orphan_after` is how long an open call may go without a single message
 /// before it is presumed to have lost its `Ended` and is closed as `orphaned`
 /// (module docs). The recorder passes at least [`MIN_ORPHAN_AFTER`].
-// Nine, two past clippy's taste. They are nine *unrelated* facts a call
-// thread needs — its queue, the shared registry, where finished calls go, three
+// Eleven, four past clippy's taste. They are *unrelated* facts a call
+// thread needs — its queue, the calls it has open, the shared registry, where finished calls go, three
 // thresholds, this instance's id, the peer link, the monitor — and bundling
 // them into a struct would only move the list somewhere with less context.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run(
-    rx: BoundedReceiver<CallMsg>,
+fn assemble(
+    rx: &BoundedReceiver<CallMsg>,
+    open: &mut HashMap<(usize, CallId), OpenCall>,
+    // Conventional calls, by channel index: at most one open per channel.
+    conv: &mut HashMap<usize, ConvCall>,
     shared: Shared,
-    delivery: Box<dyn CallDelivery>,
+    delivery: &dyn CallDelivery,
     max_call_duration: std::time::Duration,
     // Fewest voice frames a call must carry to be encoded at all
     // (`[recorder] min_voice_frames`). See [`CallMsg::Ended`] below.
@@ -248,9 +295,6 @@ pub(crate) fn run(
     // every default deployment, which is what makes the publish below free.
     monitor: Option<std::sync::Arc<crate::pipeline::monitor::MonitorHub>>,
 ) {
-    let mut open: HashMap<(usize, CallId), OpenCall> = HashMap::new();
-    // Conventional calls, by channel index: at most one open per channel.
-    let mut conv: HashMap<usize, ConvCall> = HashMap::new();
     let started = shared.metrics.counter("calls.started");
     let ended = shared.metrics.counter("calls.ended");
     let dropped = shared.metrics.counter("calls.dropped_insubstantive");
@@ -1105,6 +1149,124 @@ mod tests {
         fn deliver(&self, call: FinishedCall) {
             self.0.lock().expect("collector").push(call);
         }
+    }
+
+    /// A delivery that panics on its first `n` calls, then collects.
+    struct PanicsFirst(std::sync::atomic::AtomicUsize, Collector);
+
+    impl CallDelivery for PanicsFirst {
+        fn deliver(&self, call: FinishedCall) {
+            use std::sync::atomic::Ordering;
+            let left = self.0.load(Ordering::Relaxed);
+            if left > 0 {
+                self.0.store(left - 1, Ordering::Relaxed);
+                panic!("delivery failed");
+            }
+            self.1.deliver(call);
+        }
+    }
+
+    /// A one-site registry and a queue already holding `msgs`.
+    fn queue_of(
+        msgs: Vec<CallMsg>,
+    ) -> (
+        Shared,
+        BoundedReceiver<CallMsg>,
+        trunkd_core::chan::BoundedSender<CallMsg>,
+    ) {
+        let shared = Shared {
+            private_calls: Default::default(),
+            calls: Default::default(),
+            skip: trunkd_core::SkipList::empty(),
+            replay_clock: Default::default(),
+            metrics: trunkd_core::Metrics::new(),
+            sites: std::sync::Arc::new(vec![SiteSpec {
+                system_label: "Example Network".into(),
+                site_label: "Central".into(),
+                control_frequencies: vec![851_050_000],
+                metric_prefix: "site.0".into(),
+                display: "Example Network/Central".into(),
+            }]),
+        };
+        let (tx, rx) = trunkd_core::chan::bounded::<CallMsg>(msgs.len().max(256));
+        for m in msgs {
+            tx.send(m);
+        }
+        (shared, rx, tx)
+    }
+
+    fn run_plain(rx: BoundedReceiver<CallMsg>, shared: Shared, delivery: Box<dyn CallDelivery>) {
+        run(
+            rx,
+            shared,
+            delivery,
+            Duration::from_secs(180),
+            default_min_voice_frames(),
+            MIN_ORPHAN_AFTER,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// The messages of one whole call, under call id `n`.
+    fn whole_call(n: u64) -> Vec<CallMsg> {
+        let mut msgs = vec![started()];
+        msgs.extend(voice(20));
+        msgs.push(ended(record(Some(50061), 20)));
+        for m in &mut msgs {
+            match m {
+                CallMsg::Started { id, .. }
+                | CallMsg::Voice { id, .. }
+                | CallMsg::Ended { id, .. } => *id = trunkd_p25::site::CallId(n),
+                _ => {}
+            }
+        }
+        msgs
+    }
+
+    #[test]
+    fn a_panic_on_the_call_thread_costs_one_call_and_no_open_one() {
+        // Call 2 is on the air while call 1's end panics.
+        let mut second = whole_call(2);
+        let mut msgs: Vec<_> = second.drain(..11).collect();
+        msgs.extend(whole_call(1));
+        msgs.extend(second);
+        msgs.extend(whole_call(3));
+        let collector = Collector::default();
+        let (shared, rx, tx) = queue_of(msgs);
+        drop(tx);
+        let metrics = shared.metrics.clone();
+        run_plain(
+            rx,
+            shared,
+            Box::new(PanicsFirst(1.into(), collector.clone())),
+        );
+        let out = collector.0.lock().expect("collector");
+        assert_eq!(out.len(), 2, "calls 2 and 3");
+        assert_eq!(out[0].pcm.len(), 20 * 160, "call 2 lost no audio");
+        assert_eq!(metrics.counter(THREAD_PANICS).get(), 1);
+    }
+
+    #[test]
+    fn a_call_thread_that_keeps_panicking_ends() {
+        let (shared, rx, tx) = queue_of((1..=20).flat_map(whole_call).collect());
+        let metrics = shared.metrics.clone();
+        let collector = Collector::default();
+        run_plain(
+            rx,
+            shared,
+            Box::new(PanicsFirst(usize::MAX.into(), collector)),
+        );
+        assert_eq!(
+            metrics.counter(THREAD_PANICS).get(),
+            trunkd_supervisor::MAX_PANICS as u64
+        );
+        // The queue was still open: it is the thread that went away.
+        assert_eq!(
+            tx.send(started()),
+            trunkd_core::chan::SendOutcome::Disconnected
+        );
     }
 
     /// Drive the call thread over `msgs` and return what it delivered, with the

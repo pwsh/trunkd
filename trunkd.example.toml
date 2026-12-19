@@ -147,7 +147,8 @@ spool_cap_bytes = 1073741824 # 1 GiB
 # filling it — logs, a second recorder, an operator's copy. Whenever less than
 # this is available, the oldest spooled calls and radio-event batches are
 # evicted until it is, so the recorder never wedges on ENOSPC with calls it has
-# already decoded. 0 disables the floor.
+# already decoded. If evicting everything would still not reach the floor, the
+# calls are kept and an error is logged instead. 0 disables the floor.
 spool_min_free_bytes = 2147483648 # 2 GiB
 
 # --- SDR devices -----------------------------------------------------------

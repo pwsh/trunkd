@@ -677,10 +677,85 @@ fn now_ms() -> u64 {
     Timestamp::now().unix_millis().max(0) as u64
 }
 
+/// How a thread run under [`restart_on_panic`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadEnd {
+    /// The body returned: an orderly shutdown.
+    Finished,
+    /// The body panicked [`MAX_PANICS`] times within [`PANIC_WINDOW`].
+    GaveUp,
+}
+
+/// Panics inside [`PANIC_WINDOW`] before [`restart_on_panic`] gives up.
+pub const MAX_PANICS: usize = 5;
+/// The window [`MAX_PANICS`] is counted over.
+pub const PANIC_WINDOW: Duration = Duration::from_secs(60);
+
+/// Run a queue-consuming thread's `body` on the current thread, calling it
+/// again when it panics.
+///
+/// For the threads that own a queue's receiver and so cannot be a
+/// [`Supervised`] unit rebuilt from scratch: `body` borrows the receiver, the
+/// queue outlives the panic, and one bad item costs that item. A body that
+/// keeps panicking is given up on. The caller then lets the thread end, which
+/// drops the receiver, and whoever watches the thread must act on that.
+/// Every panic is counted in `panics` and logged.
+pub fn restart_on_panic(
+    name: &str,
+    panics: &trunkd_core::Metric,
+    mut body: impl FnMut(),
+) -> ThreadEnd {
+    let mut recent: Vec<Instant> = Vec::new();
+    loop {
+        let Err(payload) = catch_unwind(AssertUnwindSafe(&mut body)) else {
+            return ThreadEnd::Finished;
+        };
+        panics.inc();
+        let reason = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown");
+        recent.retain(|at| at.elapsed() < PANIC_WINDOW);
+        recent.push(Instant::now());
+        if recent.len() >= MAX_PANICS {
+            tracing::error!(
+                thread = name,
+                reason,
+                "thread keeps panicking; giving up on it"
+            );
+            return ThreadEnd::GaveUp;
+        }
+        tracing::error!(thread = name, reason, "thread panicked; restarting it");
+        thread::sleep(Duration::from_millis(50) * recent.len() as u32);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_panicking_body_is_run_again_until_it_returns() {
+        let panics = trunkd_core::Metrics::new().counter("t.panics");
+        let mut runs = 0;
+        let end = restart_on_panic("t", &panics, || {
+            runs += 1;
+            assert!(runs > 2, "run {runs}");
+        });
+        assert_eq!(end, ThreadEnd::Finished);
+        assert_eq!(runs, 3);
+        assert_eq!(panics.get(), 2);
+    }
+
+    #[test]
+    fn a_body_that_keeps_panicking_is_given_up_on() {
+        let panics = trunkd_core::Metrics::new().counter("t.panics");
+        let end = restart_on_panic("t", &panics, || panic!("always"));
+        assert_eq!(end, ThreadEnd::GaveUp);
+        assert_eq!(panics.get(), MAX_PANICS as u64);
+    }
 
     /// A unit that bumps a counter then panics, to exercise restart/backoff.
     struct PanicUnit {

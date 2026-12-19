@@ -1755,12 +1755,21 @@ impl EventRouter<'_> {
     /// counted in `calls.queue_dropped` — on the status line and in
     /// `/api/status` — because a lost `Ended` is a call only the call thread's
     /// orphan sweep can close.
+    ///
+    /// A queue with no call thread behind it records nothing. That is counted
+    /// in `calls.queue_disconnected` and logged once; the recorder's main loop
+    /// sees the dead thread and exits.
     fn send_call(&self, msg: CallMsg) {
-        if self.calls_tx.send(msg) == trunkd_core::chan::SendOutcome::Evicted {
-            self.shared
-                .metrics
-                .counter(crate::pipeline::calls::QUEUE_DROPPED)
-                .inc();
+        use crate::pipeline::calls::{QUEUE_DISCONNECTED, QUEUE_DROPPED};
+        use trunkd_core::chan::SendOutcome;
+        match self.calls_tx.send(msg) {
+            SendOutcome::Sent => {}
+            SendOutcome::Evicted => self.shared.metrics.counter(QUEUE_DROPPED).inc(),
+            SendOutcome::Disconnected => {
+                if self.shared.metrics.counter(QUEUE_DISCONNECTED).add(1) == 0 {
+                    tracing::error!("the call thread is gone; no calls are being recorded");
+                }
+            }
         }
     }
 
@@ -3027,6 +3036,42 @@ mod tests {
             0,
             "and hands the channel back"
         );
+    }
+
+    /// A queue whose call thread died is not silence: every lost message is
+    /// counted, apart from the ones a slow thread evicts.
+    #[test]
+    fn a_message_for_a_dead_call_thread_is_counted() {
+        use crate::pipeline::calls::{QUEUE_DISCONNECTED, QUEUE_DROPPED};
+        let cfg: Config = toml::from_str(
+            r#"
+            [[device]]
+            id = "a"
+            backend = "iqfile"
+            path = "/dev/null"
+            sample_rate = 20000000
+            center_frequency = 855500000
+            [[site]]
+            system = "Example"
+            site = "Central"
+            device = "a"
+            control_frequencies = [851050000]
+        "#,
+        )
+        .expect("parse");
+        // `unit` drops the receiving end of the calls queue as it returns.
+        let unit = unit(&cfg, 0, Arc::new(StreamEpoch::default()));
+        let router = unit.router(None);
+        for _ in 0..2 {
+            router.send_call(CallMsg::Voice {
+                site: 0,
+                id: trunkd_p25::site::CallId(1),
+                frame: [0u8; 18],
+            });
+        }
+        let count = |name| unit.shared.metrics.counter(name).get();
+        assert_eq!(count(QUEUE_DISCONNECTED), 2);
+        assert_eq!(count(QUEUE_DROPPED), 0);
     }
 
     /// Two `[[site]]`s on one tuner: the device builds one filterbank and both

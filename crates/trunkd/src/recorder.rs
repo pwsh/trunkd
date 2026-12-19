@@ -592,14 +592,33 @@ pub fn run_once_with_reload(
         "recorder running; press Ctrl+C to stop"
     );
 
-    status_loop(
+    let dead = status_loop(
         &stop,
         &reload,
         &finished,
         &metrics,
         sites.as_ref(),
         &uplink_handle,
+        &|| {
+            if call_thread.is_finished() {
+                Some("call thread")
+            } else if delivery.is_dead() {
+                Some("uplink thread")
+            } else {
+                None
+            }
+        },
     );
+    // Nothing is being recorded any more, so get out quickly: the teardown
+    // below saves what it can, but not for longer than it would be given on an
+    // ordinary stop.
+    let _deadline = dead.map(|thread| {
+        tracing::error!(
+            thread,
+            "a recorder thread died; stopping so the service manager restarts trunkd"
+        );
+        exit_unless_dropped(FAULT_TEARDOWN_LIMIT)
+    });
 
     // Teardown, strictly in reverse: the devices finish their open calls, the
     // call thread drains what they queued, and the uplink drains what the call
@@ -698,7 +717,30 @@ pub fn run_once_with_reload(
         overflow = summary.overflow_samples,
         "recorder stopped"
     );
+    if let Some(thread) = dead {
+        return Err(Error::Other(format!(
+            "the {thread} died; trunkd cannot record without it"
+        )));
+    }
     Ok(summary)
+}
+
+/// How long the teardown may take once a recorder thread has died; the same
+/// 30 s the packaged systemd unit allows a stop.
+const FAULT_TEARDOWN_LIMIT: Duration = Duration::from_secs(30);
+
+/// Exit the process with a failure after `limit`, unless the returned handle
+/// is dropped first. A drain of a long spool, or a lock the dead thread held,
+/// must not turn "exit and be restarted" into a hang nobody sees.
+fn exit_unless_dropped(limit: Duration) -> crossbeam_channel::Sender<()> {
+    let (tx, rx) = crossbeam_channel::bounded::<()>(0);
+    std::thread::spawn(move || {
+        if rx.recv_timeout(limit) == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
+            tracing::error!("teardown did not finish in time; exiting now");
+            std::process::exit(1);
+        }
+    });
+    tx
 }
 
 /// How long the call thread lets an open call go without a single message
@@ -1250,7 +1292,8 @@ fn status_loop(
     metrics: &Metrics,
     sites: &[SiteSpec],
     uplink: &Option<UplinkHandle>,
-) {
+    dead_thread: &dyn Fn() -> Option<&'static str>,
+) -> Option<&'static str> {
     let mut next = Instant::now() + STATUS_INTERVAL;
     let mut last = Throughput::default();
     while !stop.load(Ordering::Relaxed)
@@ -1261,8 +1304,13 @@ fn status_loop(
             next = Instant::now() + STATUS_INTERVAL;
             last = log_status(metrics, sites, uplink, last);
         }
+        let dead = dead_thread();
+        if dead.is_some() {
+            return dead;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
+    None
 }
 
 /// The previous status line's throughput reading, so the next one can report a
@@ -1519,6 +1567,16 @@ impl Delivery {
         })
     }
 
+    /// Whether the thread that delivers calls has ended. It outlives the main
+    /// loop, so while that runs this means it panicked for good.
+    fn is_dead(&self) -> bool {
+        match self {
+            Delivery::Keyup { uplink, .. } => !uplink.is_alive(),
+            Delivery::SpoolOnly { thread, .. } => thread.is_finished(),
+            Delivery::Disabled => false,
+        }
+    }
+
     fn describe(&self) -> &'static str {
         match self {
             Delivery::Keyup { .. } => "keyup",
@@ -1537,7 +1595,9 @@ impl Delivery {
     fn sink(&self) -> Box<dyn CallDelivery> {
         match self {
             Delivery::Keyup { uplink, .. } => Box::new(KeyupSink(uplink.clone())),
-            Delivery::SpoolOnly { tx, .. } => Box::new(SpoolSink(tx.clone())),
+            Delivery::SpoolOnly { tx, metrics, .. } => {
+                Box::new(SpoolSink(tx.clone(), metrics.counter("spool.failed")))
+            }
             Delivery::Disabled => Box::new(DropSink),
         }
     }
@@ -1602,11 +1662,16 @@ impl CallDelivery for KeyupSink {
     }
 }
 
-struct SpoolSink(Arc<BoundedSender<FinishedCall>>);
+/// The spool writer's queue, and where a call it can no longer take is counted.
+struct SpoolSink(Arc<BoundedSender<FinishedCall>>, trunkd_core::Metric);
 
 impl CallDelivery for SpoolSink {
     fn deliver(&self, call: FinishedCall) {
-        self.0.send(call);
+        let stem = call.audio_stem();
+        if self.0.send(call) == chan::SendOutcome::Disconnected {
+            self.1.inc();
+            tracing::error!(call = %stem, "the spool writer is gone; the call is lost");
+        }
     }
 }
 
@@ -1637,13 +1702,15 @@ impl SpoolWriter {
     fn start(cfg: &Config, format: AudioFormat, metrics: &Metrics) -> Result<Delivery> {
         let spool = Spool::open(cfg.uplink.spool_path.clone(), cfg.uplink.spool_cap_bytes)
             .map_err(Error::Io)?
-            .with_min_free_bytes(cfg.uplink.spool_min_free_bytes);
+            .with_min_free_bytes(cfg.uplink.spool_min_free_bytes)
+            .with_sync_failures(metrics.counter("spool.sync_failures"));
         tracing::warn!(
             dir = %spool.dir().display(),
             "[uplink] spool_only = true: calls are written to disk and never uploaded"
         );
         let (tx, rx) = chan::bounded::<FinishedCall>(64);
         let m = metrics.clone();
+        let min_free_bytes = cfg.uplink.spool_min_free_bytes;
         let thread = std::thread::Builder::new()
             .name("trunkd-spool".into())
             .spawn(move || {
@@ -1652,8 +1719,16 @@ impl SpoolWriter {
                 let bytes = m.gauge("spool.bytes");
                 let evicted = m.counter("spool.evicted");
                 let disk_free = m.gauge("spool.disk_free_bytes");
-                let sweep = |reason: &str| {
-                    let s = spool.enforce_limits();
+                let mut floor_alarm = trunkd_uplink::FloorAlarm::default();
+                // `after_store` sweeps skip the directory walk unless over a limit.
+                let mut sweep = |reason: &str, after_store: bool| {
+                    let s = if after_store {
+                        spool.enforce_after_store()
+                    } else {
+                        spool.quarantine_strays();
+                        spool.enforce_limits()
+                    };
+                    floor_alarm.check(&s, spool.dir(), min_free_bytes);
                     if s.evicted() > 0 {
                         evicted.add(s.evicted());
                         tracing::warn!(
@@ -1668,7 +1743,7 @@ impl SpoolWriter {
                     // 0 means "not measured", as in the uplink worker.
                     disk_free.set(s.free_bytes.unwrap_or(0));
                 };
-                sweep("startup");
+                sweep("startup", false);
                 let mut next_sweep = Instant::now() + SPOOL_SWEEP_INTERVAL;
                 loop {
                     // The same cadence as the uplink worker's drain timer, and
@@ -1676,7 +1751,7 @@ impl SpoolWriter {
                     // without this recorder writing a single call, so the
                     // limits are re-checked on a timer and not only on a store.
                     if Instant::now() >= next_sweep {
-                        sweep("periodic sweep");
+                        sweep("periodic sweep", false);
                         next_sweep = Instant::now() + SPOOL_SWEEP_INTERVAL;
                     }
                     let call = match rx.try_recv() {
@@ -1708,7 +1783,7 @@ impl SpoolWriter {
                             tracing::error!(error = %e, "spooling call failed");
                         }
                     }
-                    sweep("call spooled");
+                    sweep("call spooled", true);
                 }
             })
             .map_err(Error::Io)?;
@@ -1724,6 +1799,39 @@ impl SpoolWriter {
 mod tests {
     use super::*;
     use crate::config::{Device, Site, Uplink};
+
+    /// The main loop ends, naming the thread, the moment one is dead, and is
+    /// not fooled by an ordinary stop.
+    #[test]
+    fn a_dead_recorder_thread_ends_the_main_loop() {
+        let (stop, off) = (AtomicBool::new(false), AtomicBool::new(false));
+        let metrics = Metrics::new();
+        let thread = std::thread::spawn(|| ());
+        let dead = || thread.is_finished().then_some("call thread");
+        let began = Instant::now();
+        let end = status_loop(&stop, &off, &off, &metrics, &[], &None, &dead);
+        assert_eq!(end, Some("call thread"));
+        assert!(began.elapsed() < Duration::from_secs(5));
+
+        stop.store(true, Ordering::Relaxed);
+        let end = status_loop(&stop, &off, &off, &metrics, &[], &None, &|| None);
+        assert_eq!(end, None);
+    }
+
+    /// trunkd exits 1 when a thread dies for good; the packaged units have to
+    /// answer that with a restart.
+    #[test]
+    fn the_packaged_units_restart_a_failed_recorder() {
+        for unit in [
+            include_str!("../../../scripts/systemd/trunkd.service"),
+            include_str!("../../../scripts/systemd/trunkd-user.service"),
+        ] {
+            assert!(unit.lines().any(|l| l == "Restart=on-failure"));
+            // Slower than systemd's default start limit (5 in 10 s), which
+            // would otherwise leave the recorder down.
+            assert!(unit.lines().any(|l| l == "RestartSec=5"));
+        }
+    }
 
     /// The observations queue is built at exactly the configured depth: it
     /// accepts that many events without evicting, and the next one evicts the

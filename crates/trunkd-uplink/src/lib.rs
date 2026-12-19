@@ -29,14 +29,14 @@
 //! |---|---|---|
 //! | 200 `Call imported successfully.` | stored | count `uplink.uploaded` |
 //! | 200 `duplicate call rejected` | already had it | count `uplink.duplicates`, log |
-//! | 200/400 `incomplete call data: …` | the call will never be accepted | log at error, count `uplink.failed`, **do not spool** |
+//! | 200/400 `incomplete call data: …` | the call is refused as it stands | log at error, count `uplink.failed`, quarantine |
 //! | 401/403, `invalid key` | misconfiguration | log once at error, back off (default 60 s), spool |
-//! | 429, 507 | flow control | spool, pause for `Retry-After` |
+//! | 429, 507 | flow control | spool, pause for `Retry-After` (a refused `backlog` call pauses only the backlog) |
 //! | 408, 5xx, timeout, connection refused | Keyup is down or hung | spool and retry; open the circuit |
 //! | any other status (404 from a proxy, 409, 413, 422, …) | unknown | spool and retry; quarantine if it keeps failing alone |
 //!
-//! Only the rows Keyup documents as final delete a call; everything else is
-//! kept. The full table, and the one function that implements it, is
+//! Only an answer that means Keyup has the call deletes it here; everything
+//! else is kept. The full table, and the one function that implements it, is
 //! `worker::classify_with_retry_after`. While the circuit is open (Keyup timing
 //! out or answering 5xx), live calls are spooled without a request; the next
 //! drain that gets a call through closes it. See the `worker` module.
@@ -44,8 +44,8 @@
 //! An **encrypted call carries no audio**: no `audio` part is sent, while
 //! `audioName`, `audioType` and `encrypted=1` still are. Keyup is being
 //! extended to accept that; until it is, it answers `incomplete call data: no
-//! audio`, which lands in the permanent-failure row above — the call is logged
-//! and dropped rather than spooled forever.
+//! audio`, which lands in the refused row above — the call is logged and
+//! quarantined rather than retried forever.
 //!
 //! # Offline spool
 //!
@@ -61,7 +61,7 @@
 //! every [`UplinkConfig::drain_interval`], successful calls are deleted, and
 //! the spool is capped at [`UplinkConfig::spool_cap_bytes`] with oldest-first
 //! eviction. A spooled call that keeps failing while Keyup takes the others is
-//! moved to `<spool_dir>/quarantine/` (still under the cap, evicted first).
+//! moved to `<spool_dir>/quarantine/`, as is one Keyup refuses outright (still under the cap, evicted first).
 //! See the [`spool`] module for the details.
 //!
 //! The cap is only half of the storage story. It bounds what *trunkd* keeps; it
@@ -70,7 +70,8 @@
 //! enforces a **free-space floor** ([`UplinkConfig::spool_min_free_bytes`]):
 //! whenever the filesystem holding the spool has less free space than that, the
 //! oldest spooled calls are evicted until it does — even when nothing new has
-//! been spooled. See the [`disk`] module.
+//! been spooled. When evicting the whole spool could not reach the floor, the
+//! calls are kept and an error is logged instead. See the [`disk`] module.
 //!
 //! # Metrics
 //!
@@ -81,7 +82,10 @@
 //! `uplink.spool_evicted` (cap- and floor-driven evictions alike),
 //! `uplink.spooled_on_pressure` (spooled without an attempt: the queue was
 //! full or the circuit open), `uplink.spool_quarantined`,
-//! `uplink.circuit_open` (gauge, 0/1) and `uplink.queue_dropped` (calls lost
+//! `uplink.circuit_open` (gauge, 0/1), `uplink.spool_floor_unreachable`
+//! (gauge, 0/1: volume under its floor, spool not the cause),
+//! `uplink.spool_sync_failures` (files kept although their sync failed),
+//! `uplink.worker_panics` (the worker restarts itself after one) and `uplink.queue_dropped` (calls lost
 //! at submit: the overflow could not be written).
 //!
 //! ```no_run
@@ -125,7 +129,7 @@ use trunkd_core::chan::{self, BoundedSender};
 use trunkd_core::{Error, Metrics, Result};
 
 pub use broadcastify::{BroadcastifyDirect, BroadcastifyState, BroadcastifyUploader};
-pub use disk::{available_space, FreeSpaceFn, Sweep};
+pub use disk::{available_space, FloorAlarm, FreeSpaceFn, Sweep};
 pub use hold::{HoldSource, UplinkHold};
 pub use multipart::{build_form, build_multipart, build_multipart_with_priority};
 pub use spool::{call_from_sidecar, Spool, SpoolEntry, QUARANTINE_DIR};
@@ -160,7 +164,8 @@ pub struct UplinkConfig {
     /// filesystem has less than this available, the oldest spooled calls are
     /// evicted until it does — regardless of whether the spool is anywhere near
     /// [`UplinkConfig::spool_cap_bytes`], because the space is usually being
-    /// eaten by something other than trunkd. 0 disables the floor.
+    /// eaten by something other than trunkd. Nothing is evicted when the whole
+    /// spool would not be enough. 0 disables the floor.
     pub spool_min_free_bytes: u64,
     /// Timeout for one upload, connect through response. Connecting alone is
     /// held to a few seconds of it.
@@ -178,7 +183,8 @@ pub struct UplinkConfig {
     /// (`urgent` | `live` | `backlog` | `bulk`, or an integer 1–999). Sending
     /// it opts in to Keyup's flow-control contract: a full queue answers
     /// `429`/`507` with `Retry-After`, which the worker honours by spooling and
-    /// pausing. Live recorders send `live`.
+    /// pausing. Live recorders send `live`; a spooled call over an hour old
+    /// then goes up as `backlog`, with a pause of its own.
     pub priority: String,
     /// The runtime "hold uploads" switch (`[uplink] spool_only` at boot).
     ///
@@ -244,8 +250,8 @@ pub struct UplinkStats {
     /// Calls spooled without an upload attempt because the queue was full or
     /// the circuit was open (Keyup failing). Included in `spooled`.
     pub spooled_on_pressure: u64,
-    /// Spooled calls moved to `<spool>/quarantine/` after failing repeatedly
-    /// while Keyup took others.
+    /// Calls put in `<spool>/quarantine/`: refused by Keyup, failing
+    /// repeatedly while it took others, or damaged on disk.
     pub quarantined: u64,
     /// Whether live calls are going straight to the spool right now.
     pub circuit_open: bool,
@@ -271,9 +277,10 @@ impl KeyupUplink {
         if cfg.url.trim().is_empty() {
             return Err(Error::config("uplink url is empty"));
         }
-        let spool = Spool::open(cfg.spool_dir.clone(), cfg.spool_cap_bytes)?
-            .with_min_free_bytes(cfg.spool_min_free_bytes);
         let m = worker::UplinkMetrics::new(metrics);
+        let spool = Spool::open(cfg.spool_dir.clone(), cfg.spool_cap_bytes)?
+            .with_min_free_bytes(cfg.spool_min_free_bytes)
+            .with_sync_failures(m.sync_failures.clone());
         let (tx, rx) = chan::bounded::<FinishedCall>(cfg.queue_capacity);
         let overflow = worker::Overflow {
             spool: spool.clone(),
@@ -281,9 +288,10 @@ impl KeyupUplink {
             metrics: m.clone(),
         };
         let worker = worker::Worker::new(cfg, spool, m.clone());
+        let last_resort = overflow.clone();
         let handle = std::thread::Builder::new()
             .name("trunkd-uplink".into())
-            .spawn(move || worker.run(rx))
+            .spawn(move || worker.run_restarting(rx, &last_resort))
             .map_err(Error::Io)?;
         Ok(KeyupUplink {
             tx,
@@ -311,6 +319,12 @@ impl KeyupUplink {
         } else {
             Submitted::Dropped
         }
+    }
+
+    /// Whether the worker thread is running. It restarts itself after a panic;
+    /// false means it gave up, and calls only pile up in the spool from then on.
+    pub fn is_alive(&self) -> bool {
+        !self.handle.is_finished()
     }
 
     /// Read the counters.
