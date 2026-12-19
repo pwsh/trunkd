@@ -48,7 +48,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -415,6 +415,7 @@ impl Spool {
     /// Best effort and cheap: `remove_dir` fails harmlessly on a non-empty
     /// directory, which is exactly the test we want.
     pub fn prune_empty_dirs(&self) {
+        let _held = lock_date_dirs();
         prune(&self.dir, 0);
         // Its own `YYYY/MM/DD` under it; depth 0 keeps the quarantine root.
         prune(&self.dir.join(QUARANTINE_DIR), 0);
@@ -433,32 +434,31 @@ fn date_path(unix_ms: i64) -> PathBuf {
     ))
 }
 
+/// Held while a date directory is made and gets its first file, and while
+/// empty ones are removed.
+///
+/// [`Spool::prune_empty_dirs`] runs on the uplink thread, and a call thread
+/// that finds the queue full stores on its own: without this a new directory
+/// can be pruned before its first file is in it, and the call is lost.
+static DATE_DIRS: Mutex<()> = Mutex::new(());
+
+fn lock_date_dirs() -> MutexGuard<'static, ()> {
+    DATE_DIRS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Create `path`, making its directory first, and sync the parents of any
 /// directory that made, so a new day's directory survives a power loss along
 /// with the call in it.
-///
-/// [`Spool::prune_empty_dirs`] runs on the uplink thread, and a call thread
-/// that finds the queue full stores on its own: a new directory can be pruned
-/// before its first file is in it. It is made again then. Once the file exists
-/// the directory is not empty and stays, so the syncs, which can take
-/// milliseconds each, wait until after that.
 fn create_file_in_new_dir(path: &Path) -> io::Result<fs::File> {
-    const TRIES: u32 = 1_000;
     let dir = path.parent().unwrap_or(Path::new(""));
-    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
-    let mut tries = 0;
-    let file = loop {
-        tries += 1;
-        match fs::create_dir_all(dir).and_then(|()| fs::File::create(path)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < TRIES => {
-                std::thread::yield_now();
-            }
-            done => break done?,
-        }
+    let (file, missing) = {
+        let _held = lock_date_dirs();
+        let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+        fs::create_dir_all(dir)?;
+        (fs::File::create(path)?, missing)
     };
-    // After a retry, what was there at first may be new too.
-    let made = if tries > 1 { 3 } else { missing.len() };
-    for parent in dir.ancestors().skip(1).take(made) {
+    // The directory is not empty any more, so the syncs need no lock.
+    for parent in missing.iter().filter_map(|d| d.parent()) {
         sync_dir(parent);
     }
     Ok(file)

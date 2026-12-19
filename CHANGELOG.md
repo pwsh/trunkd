@@ -7,7 +7,15 @@ change configuration or behaviour; the entry says how.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-19
+
+- A call spooled because the upload queue was full could be lost when the uplink thread removed
+  its still empty date directory at that moment. The two now take turns.
+
 ## [0.4.0] - 2026-12-19
+
+Tagged without binaries: its Windows build failed a test. Use 0.4.1.
+
 
 - The free-space floor (`spool_min_free_bytes`) no longer empties the spool when that could not
   reach the floor, as when something else filled the disk. The calls are kept, an error is
@@ -37,8 +45,6 @@ change configuration or behaviour; the entry says how.
   status 1 and the service manager restarts it. The call being uploaded is kept. New counters: `calls.thread_panics`,
   `calls.queue_disconnected`, `uplink.worker_panics`.
 
-- A call spooled because the upload queue was full could be lost when the uplink thread removed
-  its still empty date directory at that moment. The directory is made again.
 - serde_json 1.0.156 or later, for RUSTSEC-2026-0659. trunkd does not use the affected kind of map.
 
 ## [0.3.1] - 2026-11-24
