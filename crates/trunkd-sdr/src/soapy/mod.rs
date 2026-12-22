@@ -846,7 +846,7 @@ impl TunerDevice for SoapyTuner {
                                 // No hardware correction: re-ask for the same
                                 // nominal frequency, pre-corrected by the new
                                 // ppm, which is exactly what the open does.
-                                retune.request(nominal);
+                                retune.request_again(nominal);
                             }
                         }
                     }

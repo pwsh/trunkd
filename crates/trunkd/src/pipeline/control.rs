@@ -84,6 +84,7 @@ use trunkd_uplink::{HoldSource, UplinkHold};
 use crate::config::{truncate_chars, Backend, Config, Device, DeviceRole, Site, Station};
 use crate::pipeline::eventarchive::{ArchiveSource, EventLogReport};
 use crate::pipeline::failrun::FailureRun;
+use crate::pipeline::keyuphttp;
 use crate::pipeline::link::LinkSlot;
 use crate::pipeline::spectrum::{spectrum_body, SpectrumFrame};
 use crate::pipeline::Shared;
@@ -4022,16 +4023,10 @@ pub(crate) fn run(
     spectrum_rx: BoundedReceiver<SpectrumFrame>,
     stop: Arc<AtomicBool>,
 ) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
+    let agent = keyuphttp::agent(HTTP_TIMEOUT);
     // Its own agent (and connection pool) so its shorter limit applies only
     // to spectrum.
-    let spectrum_agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(SPECTRUM_TIMEOUT))
-        .build()
-        .into();
+    let spectrum_agent = keyuphttp::agent(SPECTRUM_TIMEOUT);
 
     let applied = shared.metrics.counter("control.applied");
     let posted = shared.metrics.counter("control.status_posted");
@@ -4127,11 +4122,12 @@ fn fetch_desired(
     instance_id: &str,
 ) -> Result<String, FetchError> {
     let url = format!("{}?instance={}", base_url, percent_encode(instance_id));
-    match agent
-        .get(&url)
-        .header("Authorization", &format!("Bearer {api_key}"))
-        .call()
-    {
+    match keyuphttp::answer(
+        agent
+            .get(&url)
+            .header("Authorization", &format!("Bearer {api_key}"))
+            .call(),
+    ) {
         Ok(mut resp) => Ok(resp.body_mut().read_to_string().unwrap_or_default()),
         Err(ureq::Error::StatusCode(404)) => Err(FetchError::NotDeployed),
         Err(e) => Err(FetchError::Failed(e.to_string())),
@@ -4183,10 +4179,7 @@ pub(crate) fn prefetch_desired(
         tracing::debug!("desired-state prefetch skipped: not configured");
         return;
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(cfg.timeout))
-        .build()
-        .into();
+    let agent = keyuphttp::agent(cfg.timeout);
     let body = match fetch_desired(&agent, &cfg.desired_url, &cfg.api_key, &cfg.instance_id) {
         Ok(body) => body,
         Err(FetchError::NotDeployed) => {
@@ -4480,12 +4473,13 @@ fn report_status(
     // the same way: a recorder with no panel posts the body it always did.
     insert_monitor(&mut body_json, cfg.panel.as_ref());
     let body = body_json.to_string();
-    match agent
-        .post(&cfg.status_url)
-        .header("Authorization", &format!("Bearer {}", cfg.api_key))
-        .header("Content-Type", "application/json")
-        .send(body)
-    {
+    match keyuphttp::answer(
+        agent
+            .post(&cfg.status_url)
+            .header("Authorization", &format!("Bearer {}", cfg.api_key))
+            .header("Content-Type", "application/json")
+            .send(body),
+    ) {
         Ok(mut resp) => {
             posted.inc();
             let status = resp.status().as_u16();
@@ -4542,12 +4536,13 @@ fn post_spectrum(
     }
     for frame in latest.into_values() {
         let body = spectrum_body(&cfg.instance_id, &frame).to_string();
-        match agent
-            .post(&cfg.spectrum_url)
-            .header("Authorization", &format!("Bearer {}", cfg.api_key))
-            .header("Content-Type", "application/json")
-            .send(body)
-        {
+        match keyuphttp::answer(
+            agent
+                .post(&cfg.spectrum_url)
+                .header("Authorization", &format!("Bearer {}", cfg.api_key))
+                .header("Content-Type", "application/json")
+                .send(body),
+        ) {
             Ok(mut resp) => {
                 // Drain the (tiny) reply. Dropping it unread closes the socket
                 // before the server has finished writing, which keyup's edge

@@ -53,6 +53,8 @@ use serde_json::{json, Value};
 
 use trunkd_uplink::UplinkHold;
 
+use crate::pipeline::keyuphttp;
+
 /// Timeout for one archive POST, connect through response. Generous next to the
 /// control loop's: a day of gzipped event log is tens of megabytes.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -353,10 +355,7 @@ pub(crate) struct ArchiveConfig {
 
 /// Run the archive loop until `stop` is set.
 pub(crate) fn run(cfg: ArchiveConfig, state: Arc<ArchiveState>, stop: Arc<AtomicBool>) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
+    let agent = keyuphttp::agent(HTTP_TIMEOUT);
     let mut backoff = MIN_BACKOFF;
     let mut next_attempt = Instant::now();
 
@@ -435,13 +434,14 @@ fn upload_day(
     let total = head.len() as u64 + len + tail.len() as u64;
     let body = concatenation(head, &day.parts, &lengths, tail)?;
 
-    let (status, reply) = match agent
-        .post(&cfg.url)
-        .header("Authorization", &format!("Bearer {}", cfg.api_key))
-        .header("Content-Type", &content_type)
-        .header("Content-Length", &total.to_string())
-        .send(ureq::SendBody::from_owned_reader(body))
-    {
+    let (status, reply) = match keyuphttp::answer(
+        agent
+            .post(&cfg.url)
+            .header("Authorization", &format!("Bearer {}", cfg.api_key))
+            .header("Content-Type", &content_type)
+            .header("Content-Length", &total.to_string())
+            .send(ureq::SendBody::from_owned_reader(body)),
+    ) {
         Ok(mut resp) => (
             resp.status().as_u16(),
             resp.body_mut().read_to_string().unwrap_or_default(),

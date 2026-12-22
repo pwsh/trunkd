@@ -70,6 +70,7 @@ use trunkd_p25::message::{AdjacentSiteFlags, SystemServices};
 
 use crate::pipeline::eventlog::EventLog;
 use crate::pipeline::failrun::FailureRun;
+use crate::pipeline::keyuphttp;
 use crate::pipeline::nonvoice::{is_constant_broadcast, log_line, Channel, NonVoice};
 use crate::pipeline::{ObsMsg, Shared};
 
@@ -342,10 +343,7 @@ pub(crate) fn run(rx: BoundedReceiver<ObsMsg>, shared: Shared, cfg: Observations
     let dropped_log = shared.metrics.counter("event_log.dropped");
     let log_written = shared.metrics.gauge("event_log.written");
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
+    let agent = keyuphttp::agent(HTTP_TIMEOUT);
 
     // A log directory that cannot be created is a configuration problem worth
     // saying out loud, but not one worth refusing to record over.
@@ -707,12 +705,13 @@ fn drain_spool(agent: &ureq::Agent, out: &mut EventsOut) {
 
 /// One events POST, classified.
 fn post_events(agent: &ureq::Agent, cfg: &EventUplinkConfig, body: &str) -> EventAttempt {
-    match agent
-        .post(&cfg.url)
-        .header("Authorization", &format!("Bearer {}", cfg.api_key))
-        .header("Content-Type", "application/json")
-        .send(body)
-    {
+    match keyuphttp::answer(
+        agent
+            .post(&cfg.url)
+            .header("Authorization", &format!("Bearer {}", cfg.api_key))
+            .header("Content-Type", "application/json")
+            .send(body),
+    ) {
         Ok(mut resp) => {
             let status = resp.status().as_u16();
             let text = resp.body_mut().read_to_string().unwrap_or_default();
@@ -786,12 +785,13 @@ fn post_one(
         return;
     }
 
-    match agent
-        .post(&cfg.url)
-        .header("Authorization", &format!("Bearer {}", cfg.api_key))
-        .header("Content-Type", "application/json")
-        .send(body.to_string())
-    {
+    match keyuphttp::answer(
+        agent
+            .post(&cfg.url)
+            .header("Authorization", &format!("Bearer {}", cfg.api_key))
+            .header("Content-Type", "application/json")
+            .send(body.to_string()),
+    ) {
         Ok(mut resp) => {
             posted.inc();
             let status = resp.status().as_u16();
@@ -1392,6 +1392,18 @@ mod tests {
                 display: "Example/Central".into(),
             }]),
         }
+    }
+
+    #[test]
+    fn a_radio_event_batch_a_login_proxy_redirects_is_not_delivered() {
+        let (url, seen) = keyuphttp::tests::login_proxy();
+        let cfg = EventUplinkConfig {
+            url: format!("{url}/api/recorder/events"),
+            ..EventUplinkConfig::default()
+        };
+        let got = post_events(&keyuphttp::agent(HTTP_TIMEOUT), &cfg, "{}");
+        assert!(matches!(got, EventAttempt::Retry(_)), "{got:?}");
+        assert_eq!(seen.lock().expect("lock").len(), 1);
     }
 
     /// A control-channel event the raw log writes a line for.

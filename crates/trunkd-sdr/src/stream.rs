@@ -98,6 +98,18 @@ impl RetuneSlot {
         self.is_supported()
     }
 
+    /// Ask for `nominal` again unless a retune is already waiting, which is
+    /// newer and will be applied with the same correction. For the reader
+    /// thread, when a ppm change means tuning anew.
+    pub(crate) fn request_again(&self, nominal: Hz) {
+        let _ = self.pending.compare_exchange(
+            0,
+            nominal.as_u64(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
     /// Take the pending request, if any. Called only by the reader thread.
     pub fn take(&self) -> Option<Hz> {
         match self.pending.swap(0, Ordering::Relaxed) {
@@ -442,6 +454,16 @@ mod tests {
         assert!(slot.request(Hz(855_500_901)));
         assert_eq!(slot.take(), Some(Hz(855_500_901)));
         assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn asking_again_does_not_discard_a_waiting_retune() {
+        let slot = RetuneSlot::new();
+        slot.request_again(Hz(855_500_000));
+        assert_eq!(slot.take(), Some(Hz(855_500_000)), "nothing was waiting");
+        slot.request(Hz(855_500_901));
+        slot.request_again(Hz(855_500_000));
+        assert_eq!(slot.take(), Some(Hz(855_500_901)));
     }
 
     #[test]

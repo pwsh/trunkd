@@ -48,6 +48,7 @@ pub(crate) mod devicecfg;
 pub(crate) mod eventarchive;
 pub(crate) mod eventlog;
 pub(crate) mod failrun;
+pub(crate) mod keyuphttp;
 pub(crate) mod link;
 pub(crate) mod lrrp_gate;
 pub(crate) mod monitor;

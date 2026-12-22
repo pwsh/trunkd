@@ -476,6 +476,9 @@ impl Agents {
                     // an error's status is what decides the rest, so statuses
                     // must arrive as replies rather than as errors.
                     .http_status_as_error(false)
+                    // A followed redirect never carries the body along, so it
+                    // cannot deliver anything; its 200 would say it had.
+                    .max_redirects(0)
                     .user_agent("trunkd")
                     .build(),
             )
@@ -701,19 +704,36 @@ pub fn remote_id(url: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or("").trim()
+}
+
 /// The first line of `text`, capped at [`MAX_RESPONSE_LEN`] characters, with
-/// `api_key` replaced wherever it appears.
+/// `api_key` replaced wherever it appears and the query cut off every URL: a
+/// signed upload URL is a credential.
+///
+/// For people to read, never to act on.
 ///
 /// Every string that reaches an outcome (and therefore Keyup, the logs and the
 /// panel) goes through here: a server that echoes the request must not be the
 /// way a key escapes the box.
 pub fn redact(text: &str, api_key: &str) -> String {
-    let first = text.lines().next().unwrap_or("").trim();
+    let first = first_line(text);
     let cleaned = if api_key.is_empty() {
         first.to_owned()
     } else {
         first.replace(api_key, "***")
     };
+    let cleaned: String = cleaned
+        .split_inclusive(char::is_whitespace)
+        .map(|word| match word.split_once('?') {
+            Some((url, query)) if url.contains("://") => {
+                let end = &query[query.trim_end().len()..];
+                format!("{url}?…{end}")
+            }
+            _ => word.to_owned(),
+        })
+        .collect();
     cleaned.chars().take(MAX_RESPONSE_LEN).collect()
 }
 
@@ -941,7 +961,8 @@ impl BroadcastifyUploader {
             };
             return failed(None, text, note);
         }
-        match parse_stage1(&line) {
+        // The reply as it came: its URL is about to be used.
+        match parse_stage1(first_line(&reply.body)) {
             Stage1::Duplicate { code } => {
                 let mut out =
                     BroadcastifyOutcome::with_response("duplicate", with_note(line, note));
@@ -953,7 +974,7 @@ impl BroadcastifyUploader {
                 Ok(r) if r.ok() => {
                     let mut out = BroadcastifyOutcome::new("uploaded");
                     out.code = Some(code);
-                    out.remote_id = remote_id(&url);
+                    out.remote_id = remote_id(&url).map(|id| redact(&id, &cfg.api_key));
                     out.response = note;
                     out
                 }
@@ -1334,6 +1355,28 @@ mod tests {
     }
 
     #[test]
+    fn a_long_signed_url_is_put_to_whole_and_never_reported_whole() {
+        let key = block().api_key;
+        let url = format!(
+            "https://bucket.example/calls/abc123?token={}&k={key}&end=1",
+            "t".repeat(900)
+        );
+        let mut http = Fake::new().with_form(200, &format!("0 {url}\r\nmore"));
+        http.put = Some(Err(format!("cannot reach {url} now")));
+        let rig = uploader(state_with(Some(block())), http);
+        let call = sample_call();
+        let out = rig
+            .up
+            .attempt(&call, Some(b"ID3-MP3-BYTES"), false, call.ended_at_ms + 500)
+            .expect("the feature is on");
+        assert_eq!(rig.seen()[1], Req::Put(url, 13));
+        assert_eq!(
+            out.response.as_deref(),
+            Some("PUT: cannot reach https://bucket.example/calls/abc123?… now")
+        );
+    }
+
+    #[test]
     fn a_duplicate_and_a_rejection_are_told_apart() {
         let rig = uploader(
             state_with(Some(block())),
@@ -1363,6 +1406,45 @@ mod tests {
         assert_eq!(out.code, Some(100));
         assert_eq!(out.response.as_deref(), Some("100 NO-API-KEY-SPECIFIED"));
         assert_eq!(rig.up.state.status_json()["failed"], 1);
+    }
+
+    #[test]
+    fn no_step_follows_a_redirect() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/x", listener.local_addr().expect("addr"));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let mut raw = Vec::new();
+                while !raw.ends_with(b"BODY") && !raw.starts_with(b"GET ") {
+                    match sock.read(&mut buf) {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let reply: &[u8] = if raw.starts_with(b"GET ") {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                log.lock().expect("lock").push(raw[..4].to_vec());
+                let _ = sock.write_all(reply);
+            }
+        });
+        // Followed, the PUT would turn into a GET that answers 200, and a call
+        // that was never stored would count as uploaded.
+        let agents = Agents::new();
+        let status = |r: Result<HttpReply, String>| r.map(|r| r.status);
+        assert_eq!(status(agents.put_audio(&url, b"BODY")), Ok(302));
+        assert_eq!(
+            status(agents.post_form(&url, "text/plain", b"BODY")),
+            Ok(302)
+        );
+        assert_eq!(status(agents.post_claim(&url, "token", "BODY")), Ok(302));
+        assert_eq!(seen.lock().expect("lock").len(), 3, "nothing was followed");
     }
 
     #[test]

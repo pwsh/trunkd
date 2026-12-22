@@ -18,7 +18,9 @@ crossbeam-channel.workspace = true
 serde_json = "1"
 time.workspace = true
 tracing.workspace = true
-ureq = "3"
+# Below 3.6, which moves rustls from ring to aws-lc-rs, a second C library to
+# build on every platform (and cmake to build it with).
+ureq = ">=3.5.2, <3.6"
 
 # Free space on the volume the spool lives on (statvfs).
 [target.'cfg(unix)'.dependencies]

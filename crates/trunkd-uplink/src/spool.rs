@@ -17,6 +17,11 @@
 //! written first and the sidecar last, so a file-ingest watcher that sees the
 //! JSON always finds complete audio beside it.
 //!
+//! Two sites that share a system label can hear one grant in the same
+//! millisecond, which gives both calls the same name. The second is stored as
+//! `<system>_<talkgroup>~2_<start-unix-ms>`, and so on: a store never replaces
+//! another call. `~` appears in no other part of a name.
+//!
 //! An encrypted call spools its sidecar alone: Keyup ingests a metadata-only
 //! call from the JSON.
 //!
@@ -44,6 +49,7 @@
 //! *first*, being the least likely to ever be delivered — so a quarantine that
 //! grows cannot fill the disk either.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -71,6 +77,12 @@ pub const QUARANTINE_DIR: &str = "quarantine";
 /// its sidecar. That takes milliseconds, seconds on a bad disk; an hour also
 /// leaves room for an operator copying files back by hand.
 pub const STRAY_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// How many calls of one name a directory holds before a store fails.
+///
+/// Each is another site under the same system label, hearing the same
+/// talkgroup start in the same millisecond.
+const MAX_NAMESAKES: u32 = 100;
 
 /// One spooled call: its sidecar, the audio beside it (absent when encrypted),
 /// and what the pair costs on disk.
@@ -115,6 +127,9 @@ pub struct Spool {
     /// Bytes on disk as of the last [`Spool::enforce_limits`] walk, plus and
     /// minus what was stored and removed since. Shared by every clone.
     usage: Arc<AtomicU64>,
+    /// Names (without extension) being written right now, so that two threads
+    /// never choose the same one. Shared by every clone.
+    writing: Arc<Mutex<HashSet<PathBuf>>>,
     /// Files renamed into place without a successful sync.
     sync_failures: Metric,
     sync_file: fn(&fs::File) -> io::Result<()>,
@@ -136,6 +151,7 @@ impl Spool {
             min_free_bytes: 0,
             free_space: disk::available_space,
             usage: Arc::default(),
+            writing: Arc::default(),
             sync_failures: Metrics::new().counter("sync_failures"),
             sync_file: fs::File::sync_all,
         })
@@ -168,6 +184,9 @@ impl Spool {
 
     /// Write one call: `<YYYY>/<MM>/<DD>/<stem>.<ext>` plus `<stem>.json`.
     ///
+    /// The stem is [`FinishedCall::audio_stem`], numbered when another call
+    /// already has it (see the module docs).
+    ///
     /// Returns the bytes written. Pass `audio: None` for a metadata-only call.
     /// Blocks on the disk (both files are synced): never call it from a DSP
     /// thread.
@@ -188,8 +207,40 @@ impl Spool {
 
     /// Whether `call` is already on disk, spooled or quarantined.
     pub fn holds(&self, call: &FinishedCall) -> bool {
-        let sidecar = date_path(call.started_at_ms).join(format!("{}.json", call.audio_stem()));
-        self.dir.join(&sidecar).exists() || self.dir.join(QUARANTINE_DIR).join(sidecar).exists()
+        let date = date_path(call.started_at_ms);
+        let stem = call.audio_stem();
+        let sidecar = sidecar_json(call);
+        [
+            self.dir.join(&date),
+            self.dir.join(QUARANTINE_DIR).join(date),
+        ]
+        .iter()
+        .any(|dir| (1..=MAX_NAMESAKES).any(|n| is_sidecar(dir, &numbered(&stem, n), &sidecar)))
+    }
+
+    /// Choose the name a call is written under in `dir`: `stem`, or the first
+    /// numbered form of it that belongs to no other call. A name whose sidecar
+    /// already reads `sidecar` is this very call, and is used again.
+    fn claim_name(&self, dir: &Path, stem: &str, sidecar: Option<&str>) -> io::Result<NameClaim> {
+        let mut writing = lock_names(&self.writing);
+        for name in (1..=MAX_NAMESAKES).map(|n| numbered(stem, n)) {
+            let path = dir.join(&name);
+            if writing.contains(&path) {
+                continue;
+            }
+            if !in_use(dir, &name) || sidecar.is_some_and(|s| is_sidecar(dir, &name, s)) {
+                writing.insert(path.clone());
+                return Ok(NameClaim {
+                    writing: self.writing.clone(),
+                    path,
+                    name,
+                });
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{MAX_NAMESAKES} calls are already named {stem}"),
+        ))
     }
 
     fn store_under(
@@ -200,7 +251,9 @@ impl Spool {
         ext: &str,
     ) -> io::Result<u64> {
         let dir = base.join(date_path(call.started_at_ms));
-        let stem = call.audio_stem();
+        let sidecar = sidecar_json(call);
+        let claim = self.claim_name(&dir, &call.audio_stem(), Some(&sidecar))?;
+        let stem = &claim.name;
 
         let mut written = 0u64;
         if let Some(bytes) = audio.filter(|b| !b.is_empty()) {
@@ -208,7 +261,6 @@ impl Spool {
             self.write_atomic(&path, bytes)?;
             written += bytes.len() as u64;
         }
-        let sidecar = sidecar_json(call);
         self.write_atomic(&dir.join(format!("{stem}.json")), sidecar.as_bytes())?;
         written += sidecar.len() as u64;
         self.usage.fetch_add(written, Ordering::Relaxed);
@@ -265,7 +317,8 @@ impl Spool {
     }
 
     /// Move one entry out of the drain's way into
-    /// `<spool>/quarantine/YYYY/MM/DD/`, keeping its files and their names.
+    /// `<spool>/quarantine/YYYY/MM/DD/`, keeping its files and their names
+    /// (numbered, when another quarantined call has the name).
     ///
     /// The sidecar moves first: from that instant the drain no longer sees the
     /// entry, and a crash before the audio follows leaves the audio behind in
@@ -275,14 +328,25 @@ impl Spool {
         let rel = entry.json.strip_prefix(&self.dir).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "entry is not in this spool")
         })?;
-        let dest = self.dir.join(QUARANTINE_DIR).join(rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        let file = rel.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let dir = self
+            .dir
+            .join(QUARANTINE_DIR)
+            .join(rel.parent().unwrap_or(Path::new("")));
+        fs::create_dir_all(&dir)?;
+        let (stem, ext) = split_name(file);
+        // Audio left behind by a crash in here rejoins its sidecar by name.
+        let plain = dir.join(file);
+        if ext != ".json" && !plain.exists() && find_audio(&plain).0.is_none() {
+            fs::rename(&entry.json, &plain)?;
+            return Ok(plain);
         }
+        let claim = self.claim_name(&dir, stem, None)?;
+        let dest = dir.join(format!("{}{ext}", claim.name));
         fs::rename(&entry.json, &dest)?;
         if let Some(audio) = &entry.audio {
-            if let Some(name) = audio.file_name() {
-                let target = dest.with_file_name(name);
+            if let Some(ext) = audio.extension().and_then(|e| e.to_str()) {
+                let target = dir.join(format!("{}.{ext}", claim.name));
                 if let Err(e) = fs::rename(audio, &target) {
                     tracing::warn!(
                         audio = %audio.display(),
@@ -420,6 +484,53 @@ impl Spool {
         // Its own `YYYY/MM/DD` under it; depth 0 keeps the quarantine root.
         prune(&self.dir.join(QUARANTINE_DIR), 0);
     }
+}
+
+/// A name [`Spool::claim_name`] chose, reserved until this is dropped.
+struct NameClaim {
+    writing: Arc<Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+    name: String,
+}
+
+impl Drop for NameClaim {
+    fn drop(&mut self) {
+        lock_names(&self.writing).remove(&self.path);
+    }
+}
+
+fn lock_names(names: &Mutex<HashSet<PathBuf>>) -> MutexGuard<'_, HashSet<PathBuf>> {
+    names.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `n`th call named `stem`. The number goes before the last field, which
+/// stays the start time ([`SpoolEntry::started_at_ms`]).
+fn numbered(stem: &str, n: u32) -> String {
+    match stem.rsplit_once('_') {
+        _ if n < 2 => stem.to_owned(),
+        Some((head, at)) => format!("{head}~{n}_{at}"),
+        None => format!("{stem}~{n}"),
+    }
+}
+
+/// A spool file's name as its stem and the rest: `a.b_1.mp3.tmp` is `a.b_1`
+/// and `.mp3.tmp` (a system label may contain dots).
+fn split_name(file: &str) -> (&str, &str) {
+    let whole = file.strip_suffix(".tmp").unwrap_or(file);
+    let end = whole.rfind('.').unwrap_or(whole.len());
+    file.split_at(end)
+}
+
+/// Whether any file of a call named `name` is in `dir`, finished or not.
+fn in_use(dir: &Path, name: &str) -> bool {
+    ["json"].iter().chain(&AUDIO_EXTENSIONS).any(|ext| {
+        dir.join(format!("{name}.{ext}")).exists() || dir.join(format!("{name}.{ext}.tmp")).exists()
+    })
+}
+
+/// Whether `name` in `dir` is the call whose sidecar is `sidecar`.
+fn is_sidecar(dir: &Path, name: &str, sidecar: &str) -> bool {
+    fs::read(dir.join(format!("{name}.json"))).is_ok_and(|text| text == sidecar.as_bytes())
 }
 
 /// `YYYY/MM/DD` for a unix-millisecond instant, in UTC.
@@ -815,6 +926,135 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The same grant heard at `site`: same system, talkgroup and millisecond,
+    /// so the same [`FinishedCall::audio_stem`] at every site.
+    fn heard_at(site: &str) -> FinishedCall {
+        let mut c = call(1_788_012_000_123);
+        c.site = site.to_owned();
+        c
+    }
+
+    /// `(site, audio)` of every entry, sorted.
+    fn contents(entries: &[SpoolEntry]) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut out: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                let text = fs::read_to_string(&e.json).expect("sidecar");
+                let site = call_from_sidecar(&text).expect("a call").site;
+                (site, e.audio.as_ref().map(|a| fs::read(a).expect("audio")))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_call_never_overwrites_a_waiting_one_of_the_same_name() {
+        let dir = TempDir::new("namesakes");
+        let spool = Spool::open(&dir.0, 1 << 30).expect("open");
+        spool.store(&heard_at("A"), Some(b"a"), "mp3").expect("a");
+        // An encrypted one has no audio, and must not pick up its namesake's.
+        spool.store(&heard_at("B"), None, "mp3").expect("b");
+        spool.store(&heard_at("C"), Some(b"c"), "wav").expect("c");
+        let entries = spool.entries();
+        assert_eq!(
+            contents(&entries),
+            [
+                ("A".to_owned(), Some(b"a".to_vec())),
+                ("B".to_owned(), None),
+                ("C".to_owned(), Some(b"c".to_vec())),
+            ]
+        );
+        for e in &entries {
+            assert_eq!(e.started_at_ms(), Some(1_788_012_000_123), "{e:?}");
+        }
+        // The first keeps the plain name, which is also what earlier versions
+        // wrote.
+        let plain = format!("{}.json", heard_at("A").audio_stem());
+        assert!(entries.iter().any(|e| e.json.ends_with(&plain)));
+
+        // The same call again is not a namesake.
+        spool.store(&heard_at("A"), Some(b"a"), "mp3").expect("a");
+        assert_eq!(spool.entries().len(), 3);
+    }
+
+    #[test]
+    fn holds_means_this_call_not_one_of_the_same_name() {
+        let dir = TempDir::new("namesakes-holds");
+        let spool = Spool::open(&dir.0, 1 << 30).expect("open");
+        spool.store(&heard_at("A"), Some(b"a"), "mp3").expect("a");
+        assert!(spool.holds(&heard_at("A")));
+        assert!(!spool.holds(&heard_at("B")), "B is nowhere on disk");
+        spool.store(&heard_at("B"), Some(b"b"), "mp3").expect("b");
+        let first = spool
+            .entries()
+            .into_iter()
+            .find(|e| contents(std::slice::from_ref(e))[0].0 == "A")
+            .expect("A");
+        spool.remove(&first);
+        assert!(spool.holds(&heard_at("B")), "though the plain name is gone");
+    }
+
+    #[test]
+    fn a_quarantined_call_is_not_overwritten_by_its_namesake() {
+        let dir = TempDir::new("namesakes-quarantine");
+        let spool = Spool::open(&dir.0, 1 << 30).expect("open");
+        for site in ["A", "B"] {
+            let audio = site.as_bytes();
+            spool
+                .store(&heard_at(site), Some(audio), "mp3")
+                .expect(site);
+            // One at a time, so each has the plain name in the spool.
+            for e in spool.entries() {
+                spool.quarantine(&e).expect("quarantine");
+            }
+        }
+        spool
+            .store_quarantined(&heard_at("C"), Some(b"C"), "mp3")
+            .expect("c");
+        // Nor by a stray that was never theirs.
+        let stray = dir
+            .0
+            .join("2026/08/29")
+            .join(format!("{}.mp3", heard_at("A").audio_stem()));
+        fs::create_dir_all(stray.parent().expect("parent")).expect("dir");
+        fs::write(&stray, b"stray").expect("write");
+        let mut strays = Vec::new();
+        collect_strays(&dir.0, &mut strays);
+        assert_eq!(strays.len(), 1);
+        let moved = spool.quarantine(&strays[0]).expect("quarantine");
+        assert_eq!(fs::read(moved).expect("read"), b"stray");
+        assert_eq!(
+            contents(&spool.quarantined()),
+            ["A", "B", "C"].map(|s| (s.to_owned(), Some(s.as_bytes().to_vec())))
+        );
+    }
+
+    #[test]
+    fn namesakes_stored_at_the_same_moment_are_both_kept() {
+        for round in 0..50 {
+            let dir = TempDir::new(&format!("namesakes-race-{round}"));
+            let spool = Spool::open(&dir.0, 1 << 30).expect("open");
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                for site in ["A", "B"] {
+                    let (spool, gate) = (spool.clone(), &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        let audio = site.as_bytes();
+                        spool
+                            .store(&heard_at(site), Some(audio), "mp3")
+                            .expect(site);
+                    });
+                }
+            });
+            assert_eq!(
+                contents(&spool.entries()),
+                ["A", "B"].map(|s| (s.to_owned(), Some(s.as_bytes().to_vec())))
+            );
         }
     }
 

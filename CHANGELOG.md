@@ -7,6 +7,30 @@ change configuration or behaviour; the entry says how.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-22
+
+- A redirect is no longer followed when trunkd sends something. With a login page or another
+  redirecting proxy in front of Keyup, the page's `200` counted as "uploaded" and the call was
+  deleted. Radio events, event-log archives and Broadcastify uploads had the same fault. A
+  redirected call now stays in the spool and is retried. If `[uplink] url` points at an address
+  that redirects (such as `http://` to `https://`), set it to the final address: uploads through a
+  redirect never worked.
+- Old spooled calls are sent as live only after Keyup has refused them as backlog for four hours.
+  Time in which Keyup was down, refused the key, or uploads were held no longer counts, so one
+  refusal before an outage does not send the whole backlog as live afterwards.
+- A spooled call no longer overwrites another with the same system label, talkgroup and start
+  millisecond, as two sites of one system on one tuner can produce. The second is stored as
+  `<system>_<talkgroup>~2_<start>`. Files spooled by earlier versions are read as before.
+- Broadcastify Calls: an upload URL longer than 498 characters is used whole. It was cut short, so
+  the call was registered but its audio went nowhere. Signed URLs are logged and reported without
+  their query string.
+- An MP3 encoder that keeps crashing no longer costs the calls still queued when the upload thread
+  gives up; they are spooled as WAV.
+- A ppm correction pushed at the moment automatic ppm retunes a tuner no longer cancels that
+  retune (tuners without hardware frequency correction).
+- Dependencies updated within their compatible versions. ureq stays below 3.6, which would add a
+  second cryptography library to build.
+
 ## [0.4.1] - 2026-12-19
 
 - A call spooled because the upload queue was full could be lost when the uplink thread removed

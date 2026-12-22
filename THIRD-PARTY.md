@@ -11,7 +11,7 @@ that `mp3lame-sys` builds and links, are attributed in `NOTICE.md`.
 
 | License | Crates |
 |---|---|
-| MIT License | 156 |
+| MIT License | 158 |
 | ISC License | 24 |
 | Apache License 2.0 | 3 |
 | Community Data License Agreement Permissive 2.0 | 2 |
@@ -770,7 +770,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Used by:
 
 - [webpki-roots 0.26.11](https://github.com/rustls/webpki-roots)
-- [webpki-roots 1.0.11](https://github.com/rustls/webpki-roots)
+- [webpki-roots 1.0.12](https://github.com/rustls/webpki-roots)
 
 ```text
 # Community Data License Agreement - Permissive - Version 2.0
@@ -1607,7 +1607,7 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- [libloading 0.9.0](https://github.com/nagisa/rust_libloading/)
+- [libloading 0.9.1](https://github.com/nagisa/rust_libloading/)
 
 ```text
 Copyright © 2015, Simonas Kazlauskas
@@ -1629,7 +1629,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [rustls-webpki 0.103.16](https://github.com/rustls/webpki)
+- [rustls-webpki 0.103.17](https://github.com/rustls/webpki)
 
 ```text
 Except as otherwise noted, this project is licensed under the following
@@ -2044,9 +2044,9 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [cc 1.5.1](https://github.com/rust-lang/cc-rs)
+- [cc 1.15.0](https://github.com/rust-lang/cc-rs)
 - [cfg-if 1.0.5](https://github.com/rust-lang/cfg-if)
-- [find-msvc-tools 0.1.14](https://github.com/rust-lang/cc-rs)
+- [find-msvc-tools 0.1.18](https://github.com/rust-lang/cc-rs)
 
 ```text
 Copyright (c) 2014 Alex Crichton
@@ -2151,12 +2151,12 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [bitflags 2.13.2](https://github.com/bitflags/bitflags)
-- [log 0.4.34](https://github.com/rust-lang/log)
+- [log 0.4.35](https://github.com/rust-lang/log)
 - [num-complex 0.4.6](https://github.com/rust-num/num-complex)
 - [num-integer 0.1.47](https://github.com/rust-num/num-integer)
 - [num-traits 0.2.19](https://github.com/rust-num/num-traits)
-- [regex-automata 0.4.18](https://github.com/rust-lang/regex)
-- [regex-syntax 0.8.11](https://github.com/rust-lang/regex)
+- [regex-automata 0.4.19](https://github.com/rust-lang/regex)
+- [regex-syntax 0.8.12](https://github.com/rust-lang/regex)
 
 ```text
 Copyright (c) 2014 The Rust Project Developers
@@ -2226,7 +2226,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [flate2 1.1.10](https://github.com/rust-lang/flate2-rs)
+- [flate2 1.1.11](https://github.com/rust-lang/flate2-rs)
 
 ```text
 Copyright (c) 2014-2026 Alex Crichton
@@ -2386,7 +2386,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
+- [hashbrown 0.17.2](https://github.com/rust-lang/hashbrown)
 
 ```text
 Copyright (c) 2016 Amanieu d'Antras
@@ -2456,7 +2456,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [rustls 0.23.46](https://github.com/rustls/rustls)
+- [rustls 0.23.49](https://github.com/rustls/rustls)
 
 ```text
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -2491,7 +2491,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [httpdate 1.0.3](https://github.com/pyfisch/httpdate)
+- [httpdate 1.0.4](https://github.com/pyfisch/httpdate)
 
 ```text
 Copyright (c) 2016 Pyfisch
@@ -2557,7 +2557,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [indexmap 2.14.2](https://github.com/indexmap-rs/indexmap)
+- [indexmap 2.15.0](https://github.com/indexmap-rs/indexmap)
 
 ```text
 Copyright (c) 2016--2017
@@ -2592,7 +2592,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [equivalent 1.0.2](https://github.com/indexmap-rs/equivalent)
+- [equivalent 1.0.3](https://github.com/indexmap-rs/equivalent)
 
 ```text
 Copyright (c) 2016--2023
@@ -2663,7 +2663,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [sha1 0.11.0](https://github.com/RustCrypto/hashes)
-- [sha2 0.11.1](https://github.com/RustCrypto/hashes)
+- [sha2 0.11.3](https://github.com/RustCrypto/hashes)
 
 ```text
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -2870,7 +2870,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [http 1.5.0](https://github.com/hyperium/http)
+- [http 1.6.0](https://github.com/hyperium/http)
 
 ```text
 Copyright (c) 2017 http-rs authors
@@ -2941,7 +2941,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [bytes 1.12.1](https://github.com/tokio-rs/bytes)
+- [bytes 1.12.2](https://github.com/tokio-rs/bytes)
 
 ```text
 Copyright (c) 2018 Carl Lerche
@@ -3011,7 +3011,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [autocfg 1.5.1](https://github.com/cuviper/autocfg)
+- [autocfg 1.5.2](https://github.com/cuviper/autocfg)
 
 ```text
 Copyright (c) 2018 Josh Stone
@@ -3081,7 +3081,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [smallvec 1.16.2](https://github.com/servo/rust-smallvec)
+- [smallvec 1.16.7](https://github.com/smallvec/smallvec)
 
 ```text
 Copyright (c) 2018 The Servo Project Developers
@@ -3152,7 +3152,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [block-buffer 0.12.1](https://github.com/RustCrypto/utils)
+- [block-buffer 0.12.3](https://github.com/RustCrypto/utils)
 
 ```text
 Copyright (c) 2018-2025 The RustCrypto Project Developers
@@ -3222,7 +3222,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [zeroize 1.9.0](https://github.com/RustCrypto/utils)
+- [zeroize 1.9.2](https://github.com/RustCrypto/utils)
 
 ```text
 Copyright (c) 2018-2026 The RustCrypto Project Developers
@@ -3257,7 +3257,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [getrandom 0.4.3](https://github.com/rust-random/getrandom)
+- [getrandom 0.4.4](https://github.com/rust-random/getrandom)
 
 ```text
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -3293,7 +3293,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [postcard 1.1.3](https://github.com/jamesmunns/postcard)
+- [postcard 1.2.0](https://github.com/jamesmunns/postcard)
 
 ```text
 Copyright (c) 2019 Anthony James Munns
@@ -3386,12 +3386,12 @@ SOFTWARE.
 
 Used by:
 
-- [tracing-appender 0.2.5](https://github.com/tokio-rs/tracing)
-- [tracing-attributes 0.1.31](https://github.com/tokio-rs/tracing)
-- [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
+- [tracing-appender 0.2.6](https://github.com/tokio-rs/tracing)
+- [tracing-attributes 0.1.32](https://github.com/tokio-rs/tracing)
+- [tracing-core 0.1.37](https://github.com/tokio-rs/tracing)
 - [tracing-log 0.2.0](https://github.com/tokio-rs/tracing)
-- [tracing-subscriber 0.3.23](https://github.com/tokio-rs/tracing)
-- [tracing 0.1.44](https://github.com/tokio-rs/tracing)
+- [tracing-subscriber 0.3.24](https://github.com/tokio-rs/tracing)
+- [tracing 0.1.45](https://github.com/tokio-rs/tracing)
 
 ```text
 Copyright (c) 2019 Tokio Contributors
@@ -3461,8 +3461,8 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [const-oid 0.10.2](https://github.com/RustCrypto/formats)
-- [cpufeatures 0.3.1](https://github.com/RustCrypto/utils)
+- [const-oid 0.10.3](https://github.com/RustCrypto/formats)
+- [cpufeatures 0.3.2](https://github.com/RustCrypto/utils)
 
 ```text
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -3568,7 +3568,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [cmov 0.5.4](https://github.com/RustCrypto/utils)
-- [hybrid-array 0.4.15](https://github.com/RustCrypto/hybrid-array)
+- [hybrid-array 0.4.16](https://github.com/RustCrypto/hybrid-array)
 
 ```text
 Copyright (c) 2022-2026 The RustCrypto Project Developers
@@ -3603,7 +3603,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [rustls-pki-types 1.15.1](https://github.com/rustls/pki-types)
+- [rustls-pki-types 1.16.0](https://github.com/rustls/pki-types)
 
 ```text
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
@@ -3638,7 +3638,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [powerfmt 0.2.0](https://github.com/jhpratt/powerfmt)
+- [powerfmt 0.2.1](https://github.com/jhpratt/powerfmt)
 
 ```text
 Copyright (c) 2023 Jacob Pratt et al.
@@ -3667,7 +3667,7 @@ SOFTWARE.
 
 Used by:
 
-- [deranged 0.5.8](https://github.com/jhpratt/deranged)
+- [deranged 0.5.9](https://github.com/jhpratt/deranged)
 
 ```text
 Copyright (c) 2024 Jacob Pratt et al.
@@ -3696,7 +3696,7 @@ SOFTWARE.
 
 Used by:
 
-- [ctutils 0.4.8](https://github.com/RustCrypto/utils)
+- [ctutils 0.4.9](https://github.com/RustCrypto/utils)
 
 ```text
 Copyright (c) 2025-2026 The RustCrypto Project Developers
@@ -3731,29 +3731,29 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [anstream 1.0.0](https://github.com/rust-cli/anstyle.git)
-- [anstyle-parse 1.0.0](https://github.com/rust-cli/anstyle.git)
-- [anstyle-query 1.1.5](https://github.com/rust-cli/anstyle.git)
-- [anstyle-wincon 3.0.11](https://github.com/rust-cli/anstyle.git)
-- [anstyle 1.0.14](https://github.com/rust-cli/anstyle.git)
-- [clap 4.6.7](https://github.com/clap-rs/clap)
-- [clap_builder 4.6.7](https://github.com/clap-rs/clap)
-- [clap_derive 4.6.7](https://github.com/clap-rs/clap)
-- [clap_lex 1.1.1](https://github.com/clap-rs/clap)
-- [colorchoice 1.0.5](https://github.com/rust-cli/anstyle.git)
+- [anstream 1.0.1](https://github.com/rust-cli/anstyle.git)
+- [anstyle-parse 1.0.1](https://github.com/rust-cli/anstyle.git)
+- [anstyle-query 1.1.6](https://github.com/rust-cli/anstyle.git)
+- [anstyle-wincon 3.0.12](https://github.com/rust-cli/anstyle.git)
+- [anstyle 1.0.15](https://github.com/rust-cli/anstyle.git)
+- [clap 4.6.10](https://github.com/clap-rs/clap)
+- [clap_builder 4.6.10](https://github.com/clap-rs/clap)
+- [clap_derive 4.6.9](https://github.com/clap-rs/clap)
+- [clap_lex 1.1.2](https://github.com/clap-rs/clap)
+- [colorchoice 1.0.6](https://github.com/rust-cli/anstyle.git)
 - [is_terminal_polyfill 1.70.2](https://github.com/polyfill-rs/is_terminal_polyfill)
 - [once_cell_polyfill 1.70.2](https://github.com/polyfill-rs/once_cell_polyfill)
 - [serde_spanned 0.6.9](https://github.com/toml-rs/toml)
-- [serde_spanned 1.1.2](https://github.com/toml-rs/toml)
+- [serde_spanned 1.1.3](https://github.com/toml-rs/toml)
 - [toml 0.8.23](https://github.com/toml-rs/toml)
-- [toml 1.1.8+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml 1.2.3+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_datetime 0.6.11](https://github.com/toml-rs/toml)
-- [toml_datetime 1.1.2+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml_datetime 1.1.3+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_edit 0.22.27](https://github.com/toml-rs/toml)
-- [toml_edit 0.25.17+spec-1.1.0](https://github.com/toml-rs/toml)
-- [toml_parser 1.1.5+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml_edit 0.25.22+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml_parser 1.1.7+spec-1.1.0](https://github.com/toml-rs/toml)
 - [toml_write 0.1.2](https://github.com/toml-rs/toml)
-- [toml_writer 1.1.3+spec-1.1.0](https://github.com/toml-rs/toml)
+- [toml_writer 1.2.0+spec-1.1.0](https://github.com/toml-rs/toml)
 
 ```text
 Copyright (c) Individual contributors
@@ -3842,7 +3842,7 @@ SOFTWARE.
 
 Used by:
 
-- [libc 0.2.190](https://github.com/rust-lang/libc)
+- [libc 0.2.192](https://github.com/rust-lang/libc)
 
 ```text
 Copyright (c) The Rust Project Developers
@@ -3877,7 +3877,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [rand 0.10.3](https://github.com/rust-random/rand)
+- [rand 0.10.5](https://github.com/rust-random/rand)
 
 ```text
 Copyright 2018 Developers of the Rand project
@@ -3913,7 +3913,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [ureq-proto 0.6.4](https://github.com/algesten/ureq-proto)
+- [ureq-proto 0.7.2](https://github.com/algesten/ureq-proto)
 
 ```text
 Copyright 2022 Martin Algesten
@@ -3962,7 +3962,7 @@ SOFTWARE.
 
 Used by:
 
-- [crc32fast 1.5.2](https://github.com/srijs/rust-crc32fast)
+- [crc32fast 1.5.6](https://github.com/srijs/rust-crc32fast)
 
 ```text
 MIT License
@@ -3993,7 +3993,7 @@ SOFTWARE.
 
 Used by:
 
-- [ureq 3.4.2](https://github.com/algesten/ureq)
+- [ureq 3.5.2](https://github.com/algesten/ureq)
 
 ```text
 MIT License
@@ -4045,7 +4045,9 @@ Used by:
 
 - [pear 0.2.9](https://github.com/SergioBenitez/Pear)
 - [pear_codegen 0.2.9](https://github.com/SergioBenitez/Pear)
+- [windows-link 0.101.0](https://github.com/microsoft/windows-rs)
 - [windows-link 0.2.1](https://github.com/microsoft/windows-rs)
+- [windows-sys 0.101.0](https://github.com/microsoft/windows-rs)
 - [windows-sys 0.61.2](https://github.com/microsoft/windows-rs)
 
 ```text
@@ -4204,24 +4206,24 @@ SOFTWARE.
 Used by:
 
 - [adler2 2.0.1](https://github.com/oyvindln/adler2)
-- [ctrlc 3.5.2](https://github.com/Detegr/rust-ctrlc.git)
-- [itoa 1.0.18](https://github.com/dtolnay/itoa)
+- [ctrlc 3.5.4](https://github.com/Detegr/rust-ctrlc.git)
+- [itoa 1.0.19](https://github.com/dtolnay/itoa)
 - [lazy_static 1.5.1](https://github.com/rust-lang-nursery/lazy-static.rs)
 - [once_cell 1.21.4](https://github.com/matklad/once_cell)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
-- [rtrb 0.4.0](https://github.com/mgeier/rtrb)
+- [rtrb 0.4.1](https://github.com/mgeier/rtrb)
 - [semver 1.0.28](https://github.com/dtolnay/semver)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
 - [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
-- [syn 3.0.6](https://github.com/dtolnay/syn)
+- [syn 3.0.10](https://github.com/dtolnay/syn)
 - [thiserror-impl 2.0.21](https://github.com/dtolnay/thiserror)
 - [thiserror 2.0.21](https://github.com/dtolnay/thiserror)
-- [unicode-ident 1.0.26](https://github.com/dtolnay/unicode-ident)
+- [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 - [utf8-zero 0.8.1](https://github.com/algesten/utf8-zero)
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
 
@@ -4257,7 +4259,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [winnow 0.7.15](https://github.com/winnow-rs/winnow)
-- [winnow 1.0.4](https://github.com/winnow-rs/winnow)
+- [winnow 1.0.5](https://github.com/winnow-rs/winnow)
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining
@@ -4315,7 +4317,7 @@ SOFTWARE.
 
 Used by:
 
-- [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
+- [tracing-core 0.1.37](https://github.com/tokio-rs/tracing)
 
 ```text
 The MIT License (MIT)
@@ -4377,8 +4379,8 @@ SOFTWARE.
 
 Used by:
 
-- [byteorder 1.5.0](https://github.com/BurntSushi/byteorder)
-- [memchr 2.8.3](https://github.com/BurntSushi/memchr)
+- [byteorder 1.5.1](https://github.com/BurntSushi/byteorder)
+- [memchr 2.8.4](https://github.com/BurntSushi/memchr)
 
 ```text
 The MIT License (MIT)
@@ -4409,7 +4411,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [nix 0.31.3](https://github.com/nix-rust/nix)
+- [nix 0.32.0](https://github.com/nix-rust/nix)
 
 ```text
 The MIT License (MIT)
@@ -4819,7 +4821,7 @@ SOFTWARE.
 
 Used by:
 
-- [unicode-ident 1.0.26](https://github.com/dtolnay/unicode-ident)
+- [unicode-ident 1.0.27](https://github.com/dtolnay/unicode-ident)
 
 ```text
 UNICODE LICENSE V3
