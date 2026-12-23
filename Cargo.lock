@@ -795,9 +795,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
  "serde",
@@ -1115,18 +1115,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "7b7327c14fbbaded77b23f1429185cf047428534ba6ca9f748e5cc2dcafc32ba"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "b986a5e7f7af45e778b1dfb9aa98546d812c3bb6b7250d58fefc5014e90b8e7b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -1394,12 +1394,12 @@ dependencies = [
  "tungstenite",
  "ureq",
  "windows-service",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "trunkd-analog"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "num-complex",
  "serde",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-call"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "hound",
  "mp3lame-encoder",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "crossbeam-channel",
  "num-complex",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-link"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "hmac",
  "postcard",
@@ -1445,11 +1445,11 @@ dependencies = [
 
 [[package]]
 name = "trunkd-mbe"
-version = "0.4.2"
+version = "0.4.3"
 
 [[package]]
 name = "trunkd-p25"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "num-complex",
  "rustfft",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-sdr"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "hound",
  "libloading",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-supervisor"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "tracing",
  "trunkd-core",
@@ -1484,10 +1484,11 @@ dependencies = [
 
 [[package]]
 name = "trunkd-uplink"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "crossbeam-channel",
  "libc",
+ "rustls",
  "serde_json",
  "time",
  "tracing",
@@ -1545,9 +1546,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "3.5.2"
+version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
+checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
 dependencies = [
  "base64",
  "flate2",

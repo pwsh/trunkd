@@ -470,7 +470,7 @@ impl Agents {
     pub fn new() -> Agents {
         let agent = |timeout: Duration| {
             ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
+                crate::http::agent_config()
                     .timeout_global(Some(timeout))
                     // Broadcastify puts the contract in the body of a 200 and
                     // an error's status is what decides the rest, so statuses

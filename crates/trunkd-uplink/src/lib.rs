@@ -114,6 +114,7 @@ pub mod broadcastify;
 pub mod disk;
 pub mod events;
 pub mod hold;
+pub mod http;
 mod multipart;
 pub mod spool;
 mod worker;

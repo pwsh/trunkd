@@ -13,7 +13,7 @@ use ureq::{Agent, Body, Error};
 
 /// An agent whose requests take at most `timeout`, connect through reply.
 pub(crate) fn agent(timeout: Duration) -> Agent {
-    Agent::config_builder()
+    trunkd_uplink::http::agent_config()
         .timeout_global(Some(timeout))
         .max_redirects(0)
         .build()

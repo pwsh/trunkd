@@ -7,6 +7,14 @@ change configuration or behaviour; the entry says how.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-22
+
+- With `[uplink] spool_only = true` and no URL, an MP3 encoder that crashes or fails no longer costs
+  calls. A crash ended the writer and lost the calls queued behind it; the call is now stored as WAV.
+- Dependencies: ureq 3.6, quick-xml 0.43 and windows-sys 0.101. TLS still uses ring, so building needs
+  nothing new. MP3 encoding stays on LAME 3.100: 4.1 is no better on speech at 16 kbps and less exact
+  at higher bit rates.
+
 ## [0.4.2] - 2026-12-22
 
 - A redirect is no longer followed when trunkd sends something. With a login page or another

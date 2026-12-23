@@ -395,7 +395,7 @@ impl Worker {
             format: cfg.audio_format,
         };
         let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
+            crate::http::agent_config()
                 .timeout_global(Some(cfg.timeout))
                 .timeout_connect(Some(CONNECT_TIMEOUT.min(cfg.timeout)))
                 // The contract is carried in the body of a 401 and a 4xx, so

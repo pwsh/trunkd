@@ -772,27 +772,39 @@ mod tests {
         dir
     }
 
+    /// Write an executable script without this process ever holding it open for
+    /// writing. The tests run in parallel, and a child forked by another one
+    /// would inherit such a handle until its `exec`; the kernel refuses to run
+    /// a file somebody has open for writing (`ETXTBSY`, "Text file busy").
+    #[cfg(unix)]
+    fn write_script(script: &Path, text: &str) {
+        use std::io::Write;
+        let mut writer = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(script)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let mut stdin = writer.stdin.take().expect("piped");
+        stdin.write_all(text.as_bytes()).expect("write script");
+        drop(stdin);
+        assert!(writer.wait().expect("wait").success(), "writing the script");
+    }
+
     /// A stand-in for `hackrf_transfer`: ignores its arguments and cats a file.
     #[cfg(unix)]
     fn stub_transfer(dir: &Path, data: &Path, extra: &str) -> PathBuf {
         let script = dir.join("fake_hackrf_transfer.sh");
-        std::fs::write(
+        write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  echo \"args: $*\" >&2\n\
                  echo \" 4.0 MiB / 1.000 sec =  4.0 MiB/second, average power -12.4 dBfs\" >&2\n\
                  cat '{}'\n{extra}\n",
                 data.display()
             ),
-        )
-        .expect("write stub");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        );
         script
     }
 
@@ -1034,36 +1046,19 @@ mod tests {
         let dir = tmpdir("stop");
         let script = dir.join("forever.sh");
         // Produces nothing at all: only the killer thread can unblock the read.
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 600\n").expect("write");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        write_script(&script, "#!/bin/sh\nexec sleep 600\n");
 
-        // Writing a script and exec'ing it while other tests fork can hit a
-        // transient ETXTBSY, so give the spawn a few attempts before deciding
-        // the child really failed to start.
         let metrics = Metrics::new();
-        let mut stream = None;
-        for attempt in 0..5 {
-            let tuner = Box::new(HackRfTuner::open(cfg_with(script.clone())).expect("open"));
-            let s = tuner
-                .start(StreamConfig::default(), &metrics)
-                .expect("start");
-            std::thread::sleep(Duration::from_millis(150));
-            if !s.is_finished() {
-                stream = Some(s);
-                break;
-            }
-            assert!(
-                attempt < 4,
-                "child never stayed up: {:?}",
-                s.events.try_recv()
-            );
-        }
-        let stream = stream.expect("a child stayed up");
+        let tuner = Box::new(HackRfTuner::open(cfg_with(script)).expect("open"));
+        let stream = tuner
+            .start(StreamConfig::default(), &metrics)
+            .expect("start");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !stream.is_finished(),
+            "the child did not stay up: {:?}",
+            stream.events.try_recv()
+        );
 
         let t0 = std::time::Instant::now();
         stream.stop();

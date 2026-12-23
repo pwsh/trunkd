@@ -798,7 +798,7 @@ pub fn run(
         "health thresholds"
     );
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = trunkd_uplink::http::agent_config()
         .timeout_global(Some(HTTP_TIMEOUT))
         .build()
         .into();

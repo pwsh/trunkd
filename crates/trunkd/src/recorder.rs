@@ -19,6 +19,7 @@
 //! devices stop (finishing their open calls), the call queue drains, the
 //! uplink drains, and only then does the PortaPack get its board back.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1699,6 +1700,27 @@ const SPOOL_IDLE_POLL: Duration = Duration::from_millis(25);
 struct SpoolWriter;
 
 impl SpoolWriter {
+    /// `call`'s audio in `format`, with its file extension; WAV when the
+    /// encoder fails or panics. Nothing uploads these calls, so the spool holds
+    /// the only copy, and a panic here would also take the queued calls along.
+    fn encode(call: &FinishedCall, format: AudioFormat) -> (Vec<u8>, &'static str) {
+        let encoded = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            assert_ne!(call.talkgroup, tests::PANIC_ENCODER_TALKGROUP, "injected");
+            trunkd_call::encode_audio(&call.pcm, format)
+        }));
+        match encoded {
+            Ok(Ok((bytes, _, _))) => return (bytes, format.extension()),
+            Ok(Err(e)) => {
+                tracing::error!(call = %call.audio_stem(), error = %e, "audio encode failed; spooling the call as WAV");
+            }
+            Err(_) => {
+                tracing::error!(call = %call.audio_stem(), "the audio encoder panicked; spooling the call as WAV");
+            }
+        }
+        (trunkd_call::encode_wav(&call.pcm), "wav")
+    }
+
     fn start(cfg: &Config, format: AudioFormat, metrics: &Metrics) -> Result<Delivery> {
         let spool = Spool::open(cfg.uplink.spool_path.clone(), cfg.uplink.spool_cap_bytes)
             .map_err(Error::Io)?
@@ -1764,19 +1786,13 @@ impl SpoolWriter {
                     };
                     // An encrypted call has no PCM at all: it is spooled as a
                     // sidecar with no audio, exactly as it would be uploaded.
-                    let audio = if call.pcm.is_empty() {
-                        None
+                    let (audio, ext) = if call.pcm.is_empty() {
+                        (None, format.extension())
                     } else {
-                        match trunkd_call::encode_audio(&call.pcm, format) {
-                            Ok((b, _, _)) => Some(b),
-                            Err(e) => {
-                                failed.inc();
-                                tracing::error!(error = %e, "encoding call audio failed");
-                                continue;
-                            }
-                        }
+                        let (bytes, ext) = Self::encode(&call, format);
+                        (Some(bytes), ext)
                     };
-                    match spool.store(&call, audio.as_deref(), format.extension()) {
+                    match spool.store(&call, audio.as_deref(), ext) {
                         Ok(_) => stored.inc(),
                         Err(e) => {
                             failed.inc();
@@ -2641,6 +2657,50 @@ mod tests {
             capture = capture.display(),
         );
         toml::from_str(&toml).expect("conventional config")
+    }
+
+    /// A call of this talkgroup panics the spool writer's encoder.
+    pub(super) const PANIC_ENCODER_TALKGROUP: u32 = 65_001;
+
+    /// With `spool_only` the disk is the only copy: an encoder that panics
+    /// costs neither its own call nor the ones queued behind it.
+    #[test]
+    fn an_encoder_that_panics_costs_the_spool_writer_no_call() {
+        let scratch = Scratch::new("spool-encoder-panic");
+        let mut cfg = Config::default();
+        cfg.uplink.spool_only = true;
+        cfg.uplink.spool_path = scratch.0.display().to_string();
+        let metrics = Metrics::new();
+        let delivery = SpoolWriter::start(&cfg, AudioFormat::default(), &metrics).expect("starts");
+        let sink = delivery.sink();
+        for (i, tg) in [PANIC_ENCODER_TALKGROUP, 1].into_iter().enumerate() {
+            let at = 1_788_012_000_123 + i as i64 * 10_000;
+            let mut b = trunkd_call::CallBuilder::new("Example", "Site 1", at, 852_137_500, tg);
+            b.talker(9_000_011, at, false, None);
+            b.push_pcm(&[7i16; 8000]);
+            sink.deliver(b.finish(at + 1000));
+        }
+        drop(sink);
+        let stats = delivery.shutdown();
+        assert_eq!((stats.spooled, stats.failed), (2, 0));
+
+        let spool = Spool::open(&scratch.0, 1 << 30).expect("open");
+        let mut kept: Vec<(bool, bool)> = Vec::new();
+        for e in spool.entries() {
+            let audio = e.audio.expect("with its audio");
+            assert!(std::fs::metadata(&audio).expect("audio").len() > 0);
+            let hers = format!("_{PANIC_ENCODER_TALKGROUP}_");
+            kept.push((
+                audio.to_string_lossy().contains(&hers),
+                audio.extension().is_some_and(|x| x == "wav"),
+            ));
+        }
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            [(false, false), (true, true)],
+            "WAV only where MP3 failed"
+        );
     }
 
     /// A config with conventional channels and no `[[site]]` runs: the
