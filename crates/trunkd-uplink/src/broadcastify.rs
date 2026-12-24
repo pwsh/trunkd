@@ -55,7 +55,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use trunkd_call::{AudioFormat, BroadcastifyOutcome, CallKind, FinishedCall};
@@ -71,6 +71,11 @@ const CLAIM_TIMEOUT_EXTRA: Duration = Duration::from_millis(500);
 pub const REGISTER_TIMEOUT: Duration = Duration::from_secs(4);
 /// Timeout for the stage-2 audio PUT.
 pub const PUT_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long an idle connection to the audio storage may be reused. The storage
+/// closes one after 6 s, and a PUT sent at that moment is lost.
+const PUT_MAX_IDLE: Duration = Duration::from_secs(4);
+/// The same for the claim and register connections (`ureq`'s own default).
+const MAX_IDLE: Duration = Duration::from_secs(15);
 
 /// Longest response string kept in an outcome (and therefore pushed to Keyup).
 const MAX_RESPONSE_LEN: usize = 500;
@@ -468,10 +473,11 @@ impl Default for Agents {
 impl Agents {
     /// Build the three agents.
     pub fn new() -> Agents {
-        let agent = |timeout: Duration| {
+        let agent = |timeout: Duration, max_idle: Duration| {
             ureq::Agent::new_with_config(
                 crate::http::agent_config()
                     .timeout_global(Some(timeout))
+                    .max_idle_age(max_idle)
                     // Broadcastify puts the contract in the body of a 200 and
                     // an error's status is what decides the rest, so statuses
                     // must arrive as replies rather than as errors.
@@ -484,9 +490,9 @@ impl Agents {
             )
         };
         Agents {
-            claim: agent(CLAIM_TIMEOUT + CLAIM_TIMEOUT_EXTRA),
-            register: agent(REGISTER_TIMEOUT),
-            put: agent(PUT_TIMEOUT),
+            claim: agent(CLAIM_TIMEOUT + CLAIM_TIMEOUT_EXTRA, MAX_IDLE),
+            register: agent(REGISTER_TIMEOUT, MAX_IDLE),
+            put: agent(PUT_TIMEOUT, PUT_MAX_IDLE),
         }
     }
 }
@@ -523,13 +529,34 @@ impl BroadcastifyHttp for Agents {
         )
     }
 
+    /// A connection that drops before any answer gets one more try, on a new
+    /// connection and within the same [`PUT_TIMEOUT`]. Storing the same audio
+    /// at the same URL twice changes nothing, so this is safe even if the first
+    /// try did arrive.
     fn put_audio(&self, url: &str, body: &[u8]) -> Result<HttpReply, String> {
-        reply(
-            self.put
-                .put(url)
-                .header("Content-Type", "audio/mpeg")
-                .send(body),
-        )
+        let started = Instant::now();
+        let first = self
+            .put
+            .put(url)
+            .header("Content-Type", "audio/mpeg")
+            .send(body);
+        let left = PUT_TIMEOUT.saturating_sub(started.elapsed());
+        match first {
+            Err(ureq::Error::Io(e)) if !left.is_zero() => {
+                tracing::debug!(error = %e, "broadcastify audio upload dropped; sending it again");
+                reply(
+                    self.put
+                        .put(url)
+                        .config()
+                        .timeout_global(Some(left))
+                        .max_idle_age(Duration::ZERO)
+                        .build()
+                        .header("Content-Type", "audio/mpeg")
+                        .send(body),
+                )
+            }
+            other => reply(other),
+        }
     }
 }
 
@@ -1445,6 +1472,80 @@ mod tests {
         );
         assert_eq!(status(agents.post_claim(&url, "token", "BODY")), Ok(302));
         assert_eq!(seen.lock().expect("lock").len(), 3, "nothing was followed");
+    }
+
+    /// A server for `PUT … BODY` requests that answers them in order from
+    /// `script`: a status keeps the connection open, `None` reads the request
+    /// and hangs up without a word. Returns the URL and, per request seen, the
+    /// number of the connection it came in on.
+    fn put_server(script: Vec<Option<u16>>) -> (String, Arc<StdMutex<Vec<usize>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/x", listener.local_addr().expect("addr"));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            let mut script = script.into_iter();
+            for (conn, mut sock) in listener.incoming().flatten().enumerate() {
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let mut raw = Vec::new();
+                    while !raw.ends_with(b"BODY") {
+                        match sock.read(&mut buf) {
+                            Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    if !raw.ends_with(b"BODY") {
+                        break;
+                    }
+                    log.lock().expect("lock").push(conn);
+                    let Some(status) = script.next().flatten() else {
+                        break;
+                    };
+                    let reply = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+                    let _ = sock.write_all(reply.as_bytes());
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn a_put_on_a_connection_the_server_is_closing_is_sent_again_on_a_new_one() {
+        let (url, seen) = put_server(vec![Some(200), None, Some(200)]);
+        let agents = Agents::new();
+        let status = |r: Result<HttpReply, String>| r.map(|r| r.status);
+        assert_eq!(status(agents.put_audio(&url, b"BODY")), Ok(200));
+        assert_eq!(status(agents.put_audio(&url, b"BODY")), Ok(200));
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [0, 0, 1],
+            "the second call reused the connection, then opened its own"
+        );
+    }
+
+    #[test]
+    fn a_dropped_put_is_sent_again_once_and_no_more() {
+        let (url, seen) = put_server(vec![None, None, Some(200)]);
+        let err = Agents::new().put_audio(&url, b"BODY").expect_err("dropped");
+        assert!(err.contains("disconnected"), "{err}");
+        assert_eq!(seen.lock().expect("lock").len(), 2);
+    }
+
+    #[test]
+    fn a_put_the_server_answers_is_never_sent_again() {
+        let (url, seen) = put_server(vec![Some(500), Some(200)]);
+        let reply = Agents::new().put_audio(&url, b"BODY").expect("answered");
+        assert_eq!(reply.status, 500);
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn an_idle_put_connection_is_dropped_before_the_server_closes_it() {
+        // Broadcastify's storage closes a connection idle for 6 s.
+        let idle = Agents::new().put.config().max_idle_age();
+        assert!(idle <= Duration::from_secs(5), "{idle:?}");
     }
 
     #[test]

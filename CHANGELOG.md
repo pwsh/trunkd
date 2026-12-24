@@ -7,6 +7,12 @@ change configuration or behaviour; the entry says how.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-23
+
+- Fewer calls are lost on the way to Broadcastify. Its storage closes a connection after 6 idle
+  seconds, and an upload sent at that moment failed with `Peer disconnected`. trunkd now stops
+  reusing a connection before then, and sends a dropped upload once more on a new one.
+
 ## [0.4.3] - 2026-12-22
 
 - With `[uplink] spool_only = true` and no URL, an MP3 encoder that crashes or fails no longer costs
