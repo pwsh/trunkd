@@ -7,6 +7,17 @@ change configuration or behaviour; the entry says how.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-25
+
+- When Keyup fails briefly, as during a restart, the spool is tried again after 5 seconds instead of
+  at the next 30-second drain, so live calls go direct again sooner.
+- Stopping trunkd no longer waits for the whole spool to upload. It finishes the calls already
+  accepted; the rest stays on disk for the next start.
+- An MP3 encoder that fails on a call no longer costs it its audio: the call is uploaded as WAV.
+- With `spool_only = true` and no URL, a disk that falls behind no longer drops the oldest waiting
+  calls. A call the queue has no room for is written straight to the spool.
+- A P25 call longer than the 30 minutes of audio kept is now logged and counted (`calls.truncated`).
+
 ## [0.4.4] - 2026-12-23
 
 - Fewer calls are lost on the way to Broadcastify. Its storage closes a connection after 6 idle

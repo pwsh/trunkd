@@ -300,6 +300,7 @@ fn assemble(
     let dropped = shared.metrics.counter("calls.dropped_insubstantive");
     let no_audio = shared.metrics.counter("calls.dropped_no_audio");
     let discarded_empty = shared.metrics.counter("calls.discarded_empty");
+    let truncated = shared.metrics.counter("calls.truncated");
     // Private calls, counted apart from the group traffic they compete with:
     // they are the one thing on this site the recorder used to refuse, so
     // "is it following them?" has to be answerable from the status line.
@@ -375,6 +376,16 @@ fn assemble(
         // frame counts, not a measurement of this channel.
         let level = rssi_dbfs(call.rssi.as_ref());
         call.builder.set_rssi_dbfs(level);
+        if call.builder.truncated() {
+            truncated.inc();
+            tracing::warn!(
+                site = %spec.display,
+                call = id.0,
+                talkgroup = record.talkgroup.unwrap_or(0),
+                kept_s = call.builder.sample_count() / 8000,
+                "the call outlasted the longest recording kept; the rest of its audio is lost"
+            );
+        }
         let finished = call.builder.finish(end_ms);
 
         // A clear call with no audio is one Keyup can only reject (`400

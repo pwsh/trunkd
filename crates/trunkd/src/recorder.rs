@@ -1507,6 +1507,8 @@ enum Delivery {
     SpoolOnly {
         thread: std::thread::JoinHandle<()>,
         tx: Arc<BoundedSender<FinishedCall>>,
+        spool: Spool,
+        format: AudioFormat,
         metrics: Metrics,
     },
     /// `enabled = false`: assemble calls, count them, throw them away.
@@ -1596,9 +1598,19 @@ impl Delivery {
     fn sink(&self) -> Box<dyn CallDelivery> {
         match self {
             Delivery::Keyup { uplink, .. } => Box::new(KeyupSink(uplink.clone())),
-            Delivery::SpoolOnly { tx, metrics, .. } => {
-                Box::new(SpoolSink(tx.clone(), metrics.counter("spool.failed")))
-            }
+            Delivery::SpoolOnly {
+                tx,
+                spool,
+                format,
+                metrics,
+                ..
+            } => Box::new(SpoolSink {
+                tx: tx.clone(),
+                spool: spool.clone(),
+                format: *format,
+                stored: metrics.counter("spool.stored"),
+                failed: metrics.counter("spool.failed"),
+            }),
             Delivery::Disabled => Box::new(DropSink),
         }
     }
@@ -1638,6 +1650,7 @@ impl Delivery {
                 thread,
                 tx,
                 metrics,
+                ..
             } => {
                 drop(tx);
                 let _ = thread.join();
@@ -1663,16 +1676,26 @@ impl CallDelivery for KeyupSink {
     }
 }
 
-/// The spool writer's queue, and where a call it can no longer take is counted.
-struct SpoolSink(Arc<BoundedSender<FinishedCall>>, trunkd_core::Metric);
+/// The spool writer's queue. A call it has no room for is written here, on the
+/// call thread: the disk is the only copy, so nothing queued may be evicted.
+struct SpoolSink {
+    tx: Arc<BoundedSender<FinishedCall>>,
+    spool: Spool,
+    format: AudioFormat,
+    stored: trunkd_core::Metric,
+    failed: trunkd_core::Metric,
+}
 
 impl CallDelivery for SpoolSink {
     fn deliver(&self, call: FinishedCall) {
-        let stem = call.audio_stem();
-        if self.0.send(call) == chan::SendOutcome::Disconnected {
-            self.1.inc();
-            tracing::error!(call = %stem, "the spool writer is gone; the call is lost");
-        }
+        let call = match self.tx.try_send(call) {
+            Ok(()) => return,
+            Err(
+                crossbeam_channel::TrySendError::Full(call)
+                | crossbeam_channel::TrySendError::Disconnected(call),
+            ) => call,
+        };
+        SpoolWriter::store(&self.spool, &call, self.format, &self.stored, &self.failed);
     }
 }
 
@@ -1721,6 +1744,31 @@ impl SpoolWriter {
         (trunkd_call::encode_wav(&call.pcm), "wav")
     }
 
+    /// Write one call to the spool, and count it.
+    fn store(
+        spool: &Spool,
+        call: &FinishedCall,
+        format: AudioFormat,
+        stored: &trunkd_core::Metric,
+        failed: &trunkd_core::Metric,
+    ) {
+        // An encrypted call has no PCM at all: it is spooled as a sidecar with
+        // no audio, exactly as it would be uploaded.
+        let (audio, ext) = if call.pcm.is_empty() {
+            (None, format.extension())
+        } else {
+            let (bytes, ext) = Self::encode(call, format);
+            (Some(bytes), ext)
+        };
+        match spool.store(call, audio.as_deref(), ext) {
+            Ok(_) => stored.inc(),
+            Err(e) => {
+                failed.inc();
+                tracing::error!(call = %call.audio_stem(), error = %e, "spooling call failed; it is lost");
+            }
+        }
+    }
+
     fn start(cfg: &Config, format: AudioFormat, metrics: &Metrics) -> Result<Delivery> {
         let spool = Spool::open(cfg.uplink.spool_path.clone(), cfg.uplink.spool_cap_bytes)
             .map_err(Error::Io)?
@@ -1732,6 +1780,7 @@ impl SpoolWriter {
         );
         let (tx, rx) = chan::bounded::<FinishedCall>(64);
         let m = metrics.clone();
+        let writer_spool = spool.clone();
         let min_free_bytes = cfg.uplink.spool_min_free_bytes;
         let thread = std::thread::Builder::new()
             .name("trunkd-spool".into())
@@ -1745,12 +1794,12 @@ impl SpoolWriter {
                 // `after_store` sweeps skip the directory walk unless over a limit.
                 let mut sweep = |reason: &str, after_store: bool| {
                     let s = if after_store {
-                        spool.enforce_after_store()
+                        writer_spool.enforce_after_store()
                     } else {
-                        spool.quarantine_strays();
-                        spool.enforce_limits()
+                        writer_spool.quarantine_strays();
+                        writer_spool.enforce_limits()
                     };
-                    floor_alarm.check(&s, spool.dir(), min_free_bytes);
+                    floor_alarm.check(&s, writer_spool.dir(), min_free_bytes);
                     if s.evicted() > 0 {
                         evicted.add(s.evicted());
                         tracing::warn!(
@@ -1784,21 +1833,7 @@ impl SpoolWriter {
                         }
                         Err(crossbeam_channel::TryRecvError::Disconnected) => break,
                     };
-                    // An encrypted call has no PCM at all: it is spooled as a
-                    // sidecar with no audio, exactly as it would be uploaded.
-                    let (audio, ext) = if call.pcm.is_empty() {
-                        (None, format.extension())
-                    } else {
-                        let (bytes, ext) = Self::encode(&call, format);
-                        (Some(bytes), ext)
-                    };
-                    match spool.store(&call, audio.as_deref(), ext) {
-                        Ok(_) => stored.inc(),
-                        Err(e) => {
-                            failed.inc();
-                            tracing::error!(error = %e, "spooling call failed");
-                        }
-                    }
+                    Self::store(&writer_spool, &call, format, &stored, &failed);
                     sweep("call spooled", true);
                 }
             })
@@ -1806,6 +1841,8 @@ impl SpoolWriter {
         Ok(Delivery::SpoolOnly {
             thread,
             tx: Arc::new(tx),
+            spool,
+            format,
             metrics: metrics.clone(),
         })
     }
@@ -2701,6 +2738,41 @@ mod tests {
             [(false, false), (true, true)],
             "WAV only where MP3 failed"
         );
+    }
+
+    /// Neither a full queue nor a writer that is gone costs a call.
+    #[test]
+    fn a_spool_writer_that_cannot_keep_up_costs_no_call() {
+        let scratch = Scratch::new("spool-sink-full");
+        let spool = Spool::open(&scratch.0, 1 << 30).expect("open");
+        let metrics = Metrics::new();
+        // Nobody reads the queue: it holds one call and is then full.
+        let (tx, rx) = chan::bounded::<FinishedCall>(1);
+        let sink = SpoolSink {
+            tx: Arc::new(tx),
+            spool: spool.clone(),
+            format: AudioFormat::Wav,
+            stored: metrics.counter("spool.stored"),
+            failed: metrics.counter("spool.failed"),
+        };
+        let call = |i: i64| {
+            let at = 1_788_012_000_123 + i * 10_000;
+            let mut b = trunkd_call::CallBuilder::new("Example", "Site 1", at, 852_137_500, 1);
+            b.push_pcm(&[7i16; 8000]);
+            b.finish(at + 1000)
+        };
+        sink.deliver(call(0));
+        sink.deliver(call(1));
+        assert_eq!(spool.entries().len(), 1, "the second went to disk itself");
+        assert_eq!(
+            rx.try_recv().expect("queued").started_at_ms,
+            call(0).started_at_ms
+        );
+        drop(rx);
+        sink.deliver(call(2));
+        assert_eq!(spool.entries().len(), 2);
+        assert_eq!(metrics.counter("spool.stored").get(), 2);
+        assert_eq!(metrics.counter("spool.failed").get(), 0);
     }
 
     /// A config with conventional channels and no `[[site]]` runs: the

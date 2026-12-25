@@ -652,7 +652,7 @@ impl CallBuilder {
 
     /// Append synthesized 8 kHz mono audio.
     ///
-    /// Silently stops appending once the cap is reached; [`Self::truncated`]
+    /// Stops appending once the cap is reached; [`Self::truncated`]
     /// then reports true.
     pub fn push_pcm(&mut self, samples: &[i16]) {
         if self.pcm.len() >= self.max_samples {

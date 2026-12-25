@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-analog"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "num-complex",
  "serde",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-call"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "hound",
  "mp3lame-encoder",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-core"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "crossbeam-channel",
  "num-complex",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-link"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "hmac",
  "postcard",
@@ -1445,11 +1445,11 @@ dependencies = [
 
 [[package]]
 name = "trunkd-mbe"
-version = "0.4.4"
+version = "0.4.5"
 
 [[package]]
 name = "trunkd-p25"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "num-complex",
  "rustfft",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-sdr"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "hound",
  "libloading",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-supervisor"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "tracing",
  "trunkd-core",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "trunkd-uplink"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "crossbeam-channel",
  "libc",
